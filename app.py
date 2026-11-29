@@ -41,8 +41,6 @@ LABEL_SPEC = """You are now preparing the corrected label artwork. The user mess
 Rules: change only what a finding supports; keep the pack's own wording where it already meets the requirement in substance; add nothing the label did not say and no finding calls for; never invent a figure, licence number, date, address, claim or certificate: write [ ] where a figure must come from the formulation sheet or an analytical report. No em dashes.
 Edit fields: "type" ("text", "table", "veg_mark" or "remove"); "mode" ("replace" for text that exists on the label, "add" for a mandatory item that is missing); "page" (integer, as listed); "anchor" (for replace: the exact words printed at the start of the text block to be replaced, copied letter for letter, 3 to 12 words; empty for add); "region_norm" ([x0, y0, x1, y1] as fractions 0 to 1 of the page width and height: for replace, tight around the WHOLE text block that is replaced; for add, an empty area of the same panel big enough for the text, clear of logos, QR codes and graphics). For type text: "text" (the new wording, \n for line breaks), "bold" (true or false), "align" ("left" or "center"). For type table: "rows" (list of rows, each a list of cell strings, first row the header). For type veg_mark: "variant" ("veg" or "non_veg") and region_norm tight around the existing mark.
 For type remove: "region_norm" tight around a seal, logo, claim or device that a finding says must be deleted (add "anchor" if it is printed text); use it only when a finding requires the deletion. Read every region_norm from the grid view that accompanies each page. The app cannot draw logos, seals, QR codes or photographs: do not add or change them. Put in "notes" what a designer must do by hand (for example remove a certification seal, replace a logo). Keep each new text short enough for its region, and do not rewrite paragraphs that need no change."""
-QUICK_SPEC = """Write a SHORT report in Markdown, about one page, with exactly these sections: 1 Product (one line); 2 Verdict (2 to 4 plain sentences on the most serious problems); 3 Main deficiencies (a table with the columns Sr., As printed, Deficiency, Provision (N22 and N16), Severity, Correction; only Critical and Major findings, at most 12 rows, every cell short); 4 Composition check (3 to 6 short bullet lines: category, Schedule problems, dose reconciliation result); 5 Cannot verify from the label (at most 6 short bullets). Do NOT write the full checklist table, a corrected wording section, a suggested label, an exposure section or a sources section: the Full report does those."""
-WRAPPER_QUICK = re.sub(r"\n3\. .*?\n4\.", lambda m: "\n3. " + QUICK_SPEC + "\n4.", WRAPPER, flags=re.S)
 NEWLABEL_SPEC = """There is NO label yet. Build the compliant label from the case documents and the pasted case details. Return ONE JSON object only, with no text outside it, with two keys.
 "case_review": {"summary": string (3 to 6 sentences: what the product is and the main points), "composition_findings": list of {"ingredient","issue","provision","action"} for every ingredient or quantity that raises a problem (Schedule entry, plant part, permitted range, marker, source, one RDA ceiling, dose reconciliation at the daily dose, animal origin), "daily_dose": string (the daily dose and whether every ingredient fits its permitted range at that dose), "claims_decisions": list of {"claim","decision" ("keep", "change" or "remove"),"reason"} for every claim the client proposes, "assumptions": list of strings, "open_points": list of strings (what the client must still give).}
 "label": {"brand": string, "category": string (a prescribed category term, capital letters), "descriptor": string (the name of the food with its actives and dosage form), "target_group": string, "veg": "veg" or "non_veg" (decided from every ingredient and the capsule shell, animal-source vitamin D3 included), "claims": list of strings (only claims that may stay), "net_quantity": string, "colors": {"primary": "#RRGGBB", "accent": "#RRGGBB"} (use the brand colours if the case gives them, else a calm professional pair; primary must be dark), "nutrition": {"heading": string (per tablet or capsule, serving size, servings per pack), "rows": list of [nutrient, per serve, per cent RDA] with energy, protein, carbohydrate, total sugars, added sugars, total fat, saturated fat, trans fat, sodium, then every vitamin, mineral and active, "footnote": string}, "ingredients": string (descending order, additives with INS numbers, botanical names with the part used, source of every mineral and vitamin), "statements": list of strings (every mandatory advisory statement in the prescribed wording, starting with NOT FOR MEDICINAL USE, recommended usage as a quantity, duration of usage, do not exceed the recommended daily usage, the warnings and Schedule cautions, not a substitute for a varied diet, out of reach of children, and the allergen statement where needed), "storage": string, "manufacturer": string ("Manufactured by", full name and address, licence number), "marketer": string, "consumer_care": string (name, address, telephone, e-mail), "price_lines": list of strings (the Maximum Retail Price line must say inclusive of all taxes, and the unit sale price line), "date_lines": ["Batch No.:", "Mfg. Date:", "Exp. Date:"]}.
@@ -54,8 +52,7 @@ WRAPPER_LABEL = re.sub(r"\n3\. .*?\n4\.", lambda m: "\n3. " + LABEL_SPEC + "\n4.
 APP_TITLE = os.getenv("APP_TITLE", "FSSAI NUTRACEUTICAL LABELLING PROJECT")
 APP_DESC = os.getenv("APP_DESCRIPTION", "Label audit system for nutraceutical products and food supplements, to find the mistakes in their labelling.")
 REVISE_EFFORT = os.getenv("REVISE_EFFORT", "medium").strip().lower()
-QUICK_EFFORT = os.getenv("QUICK_EFFORT", "medium").strip().lower()
-APP_VERSION = "2026-11-22 any file type"
+APP_VERSION = "2026-11-23 full report every time"
 LABEL_EFFORT = os.getenv("LABEL_EFFORT", "medium").strip().lower()
 EFFORT_NAMES = {"low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra", "max": "Max"}
 
@@ -492,7 +489,7 @@ def parse_answer(buf):
     data = fullreport.repair_json(buf)
     return data, ("The model's answer was cut off at the output limit. The report holds everything that was complete; "
                   "later parts (for example the last findings or the suggested label) may be missing. "
-                  "Run it again with AUDIT_EFFORT set to high, or use the Quick text report, for a complete one.")
+                  "Run it again with AUDIT_EFFORT set to high for a complete one.")
 
 
 def finish_full(data, warn, pdf, work, meta, blobs, label, skill_text=None, with_label=False):
@@ -633,20 +630,8 @@ def execute_new_label(blocks, case_text, meta, skill_text, names=()):
         st.error(f"Could not build the label: {e}")
 
 
-def quick_docx(rep, lab):
-    raw = md_to_docx(rep)
-    if not lab:
-        return raw
-    try:
-        dp = os.path.join(tempfile.mkdtemp(), "quick.docx")
-        open(dp, "wb").write(raw)
-        labelart.append_to_docx(dp, lab["png"], lab["png_blue"])
-        return open(dp, "rb").read()
-    except Exception:
-        return raw
-
-
-def execute_audit(blobs, meta, listing, notes, full, make_label, skill_text, extra_blocks=None):
+def execute_audit(blobs, meta, listing, notes, make_label, skill_text, extra_blocks=None):
+    """Every audit gives the full report: marked artwork, deficiency schedule and Word report."""
     work = tempfile.mkdtemp()
     pdf = os.path.join(work, "artwork.pdf")
     try:
@@ -655,50 +640,34 @@ def execute_audit(blobs, meta, listing, notes, full, make_label, skill_text, ext
         pmap_text = ("Artwork pages in order (page numbers for the findings):\n" +
                      "\n".join(f"Page {i}: {t}" for i, t in enumerate(pmap, 1)) + "\n\n")
         meta["pmap"] = pmap_text
-        if full:
-            content += grid_blocks(pdf)
+        content += grid_blocks(pdf)
     except Exception as e:
         st.error(f"Could not read the uploaded files: {e}")
         return
-    task = ("Run Steps 1 to 4 of the skill fully and return the JSON object described in the environment overrides."
-            if full else
-            "Run Steps 1 to 4 of the skill and write the SHORT report described in the environment overrides.")
     content.append({"type": "text", "text": (
         f"Audit this label.\nClient: {meta['client'] or 'not given'}\nProduct: {meta['product'] or 'not given'}\n"
-        f"Audit date: {meta['date_str']}\n{pmap_text if full else ''}"
-        f"Online listing text:\n{listing or 'none supplied'}\n\nNotes:\n{notes or 'none'}\n\n{task}")})
-    system = [{"type": "text", "text": WRAPPER_FULL if full else WRAPPER_QUICK},
+        f"Audit date: {meta['date_str']}\n{pmap_text}"
+        f"Online listing text:\n{listing or 'none supplied'}\n\nNotes:\n{notes or 'none'}\n\n"
+        "Run Steps 1 to 4 of the skill fully and return the JSON object described in the environment overrides.")})
+    system = [{"type": "text", "text": WRAPPER_FULL},
               {"type": "text", "text": skill_text, "cache_control": {"type": "ephemeral"}}]
     ph = st.empty()
     try:
         with st.spinner("Audit in progress. This can take 3 to 10 minutes."):
-            buf, stop = call_claude(system, content, ph, live=not full, effort=None if full else QUICK_EFFORT)
+            buf, stop = call_claude(system, content, ph, live=False)
         ph.empty()
         st.session_state["blobs"], st.session_state["meta"] = blobs, meta
         st.session_state["extra_blocks"] = list(extra_blocks or [])
         st.session_state["pdf"] = open(pdf, "rb").read()
-        if not full:
-            if stop == "max_tokens":
-                buf += "\n\n**[The report stopped at the output limit. The admin can raise MAX_OUTPUT_TOKENS.]**"
-            st.session_state["report"] = buf
-            st.session_state["name"] = re.sub(r"[^A-Za-z0-9_-]+", "_", meta["product"] or "label") + "_Label_Audit_Report"
-            if make_label:
-                try:
-                    with st.spinner("Creating the final label artwork..."):
-                        st.session_state["label"] = create_label(skill_text, buf, meta, blobs, pdf, work)
-                except Exception as e:
-                    st.session_state["label_error"] = f"The report is ready, but the final label could not be created: {e}"
-            save_history(buf, None, meta["product"], meta["client"], meta["date"], [n for n, _ in blobs])
-        else:
-            try:
-                data, warn = parse_answer(buf)
-            except Exception:
-                with st.expander("Raw model output"):
-                    st.code(buf[:20000])
-                st.error("The model's answer was not valid JSON" + (" (it hit the output limit)." if stop == "max_tokens" else ".")
-                         + " Run the audit again, set AUDIT_EFFORT to high, or use the Quick report.")
-                return
-            finish_full(data, warn, pdf, work, meta, blobs, meta["product"], skill_text=skill_text, with_label=make_label)
+        try:
+            data, warn = parse_answer(buf)
+        except Exception:
+            with st.expander("Raw model output"):
+                st.code(buf[:20000])
+            st.error("The model's answer was not valid JSON" + (" (it hit the output limit)." if stop == "max_tokens" else ".")
+                     + " Run the audit again, or set AUDIT_EFFORT to high.")
+            return
+        finish_full(data, warn, pdf, work, meta, blobs, meta["product"], skill_text=skill_text, with_label=make_label)
     except anthropic.APIError as e:
         st.error(f"API error: {e}")
     except Exception as e:
@@ -706,16 +675,13 @@ def execute_audit(blobs, meta, listing, notes, full, make_label, skill_text, ext
 
 
 def render_label(skill_text):
-    full, quick = st.session_state.get("full"), st.session_state.get("report")
-    if not (full or quick):
+    full = st.session_state.get("full")
+    if not full:
         return
-    data = full["data"] if full else quick
-    name = full["name"] if full else st.session_state.get("name", "Label_Audit_Report")
     if not st.session_state.get("pdf"):
         st.info("The artwork of this audit is no longer in memory. Run the audit again to create the label.")
         return
-    r = full or {}
-    return _render_label(skill_text, data, name, r)
+    return _render_label(skill_text, full["data"], full["name"], full)
 
 
 def _render_label(skill_text, data, name, r):
@@ -781,8 +747,8 @@ def _render_label(skill_text, data, name, r):
 
 
 def render_revise(skill_text):
-    full, quick, newl = st.session_state.get("full"), st.session_state.get("report"), st.session_state.get("newlabel")
-    if not (full or quick or newl) or not (newl or st.session_state.get("blobs")):
+    full, newl = st.session_state.get("full"), st.session_state.get("newlabel")
+    if not (full or newl) or not (newl or st.session_state.get("blobs")):
         return
     st.divider()
     st.markdown("**Ask for changes**")
@@ -839,29 +805,6 @@ def render_revise(skill_text):
             open(pdf, "wb").write(st.session_state["pdf"])
             finish_full(data, warn, pdf, work, meta, blobs, (meta["product"] or "label") + " (revised)",
                         skill_text=skill_text, with_label=bool(st.session_state.get("label")))
-        else:
-            content.append({"type": "text", "text": (
-                f"CURRENT REPORT:\n{quick}\n\nCHANGE REQUESTED BY THE USER:\n{instr.strip()}\n\n"
-                "Return the complete updated report in the same Markdown structure. Change only what the user asks. "
-                "Check the label before agreeing; if the label shows the defect, keep the finding and say why at the end.")})
-            system = [{"type": "text", "text": WRAPPER_QUICK},
-                      {"type": "text", "text": skill_text, "cache_control": {"type": "ephemeral"}}]
-            with st.spinner("Applying your changes..."):
-                buf, stop = call_claude(system, content, ph, live=False, effort=REVISE_EFFORT)
-            ph.empty()
-            had_label = bool(st.session_state.get("label"))
-            st.session_state["report"] = buf
-            st.session_state.pop("label", None)
-            if had_label and st.session_state.get("pdf"):
-                try:
-                    wk = tempfile.mkdtemp()
-                    pf = os.path.join(wk, "artwork.pdf")
-                    open(pf, "wb").write(st.session_state["pdf"])
-                    with st.spinner("Updating the final label artwork..."):
-                        st.session_state["label"] = create_label(skill_text, buf, meta, blobs, pf, wk)
-                except Exception as e:
-                    st.session_state["label_error"] = f"The report was changed, but the final label could not be updated: {e}"
-            save_history(buf, None, (meta["product"] or "label") + " (revised)", meta["client"], meta["date"], [n for n, _ in blobs])
         st.rerun()
     except anthropic.APIError as e:
         st.error(f"API error: {e}")
@@ -906,14 +849,13 @@ def page_audit(skill_text, est_tokens):
             listing = st.text_area("Online listing text: title, description, price, seller details", height=110)
             notes = st.text_area("Extra notes: usage, formulation sheet figures, anything known", height=80)
         if no_label:
-            make_label, mode = True, "Full report with marked artwork (Word)"
+            make_label = True
             b1, b2, b3 = st.columns([3, 2, 1.6])
             b1.caption("The app reads the case, checks the composition and the claims, and draws a compliant label.")
         else:
             make_label = st.checkbox("Also create the final label artwork (the corrected label, added to the Word report)", value=True)
             b1, b2, b3 = st.columns([3, 2, 1.6])
-            mode = b1.selectbox("Report type", ["Full report with marked artwork (Word)", "Quick text report"],
-                                label_visibility="collapsed")
+            b1.caption("Every audit gives the full report: marked artwork, deficiency schedule, Word report and corrected label.")
         b2.markdown(f'<div class="badge">{model_label()}</div>', unsafe_allow_html=True)
         can_run = bool(files or case_text.strip()) if no_label else bool(files)
         run = b3.button("Create label" if no_label else "Run audit", type="primary", disabled=not can_run, width="stretch")
@@ -928,7 +870,7 @@ def page_audit(skill_text, est_tokens):
         if not api_key():
             st.error("ANTHROPIC_API_KEY is not set.")
             return
-        for k in ("report", "name", "full", "blobs", "meta", "pdf", "label", "label_error", "label_debug", "newlabel"):
+        for k in ("full", "blobs", "meta", "pdf", "label", "label_error", "label_debug", "newlabel"):
             st.session_state.pop(k, None)
         blobs = [(f.name, f.getvalue()) for f in files]
         meta = {"product": product, "client": client_name, "date": audit_date, "date_str": audit_date.strftime("%d.%m.%Y")}
@@ -952,7 +894,7 @@ def page_audit(skill_text, est_tokens):
             if not art:
                 st.error("No label artwork was found. Upload the label as PDF or pictures, or tick 'No label yet' to create the label from the case details.")
                 return
-            execute_audit(art, meta, listing, notes, mode.startswith("Full"), make_label, skill_text, extra_blocks=doc_blocks(docs))
+            execute_audit(art, meta, listing, notes, make_label, skill_text, extra_blocks=doc_blocks(docs))
 
     nl = st.session_state.get("newlabel")
     if nl:
@@ -972,10 +914,9 @@ def page_audit(skill_text, est_tokens):
                         st.write("- " + w)
         render_revise(skill_text)
         return
-    full_r, quick_r = st.session_state.get("full"), st.session_state.get("report")
-    if full_r or quick_r:
-        if st.session_state.get("label_error"):
-            st.warning(st.session_state["label_error"])
+    full_r = st.session_state.get("full")
+    if full_r and st.session_state.get("label_error"):
+        st.warning(st.session_state["label_error"])
     if full_r:
         r = full_r
         st.download_button("Download Word report", r["docx"], f"{r['name']}.docx", DOCX_MT, type="primary")
@@ -994,16 +935,6 @@ def page_audit(skill_text, est_tokens):
         with t_mark:
             for i, img in enumerate(r["marked"], 1):
                 st.image(img, caption=f"Artwork page {i}")
-        with t_lab:
-            render_label(skill_text)
-    elif quick_r:
-        rep, nm = quick_r, st.session_state.get("name", "Label_Audit_Report")
-        d1, d2 = st.columns(2)
-        d1.download_button("Download Word report", quick_docx(rep, st.session_state.get("label")), f"{nm}.docx", DOCX_MT, type="primary")
-        d2.download_button("Download Markdown", rep, f"{nm}.md", "text/markdown")
-        t_rep, t_lab = st.tabs(["Report", "Final label"])
-        with t_rep:
-            st.markdown(rep)
         with t_lab:
             render_label(skill_text)
     render_revise(skill_text)

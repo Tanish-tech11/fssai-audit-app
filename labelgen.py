@@ -29,6 +29,14 @@ def _s(v):
     return "" if v is None else str(v)
 
 
+def _pre(prefix, v, default=""):
+    """prefix + value, without doubling a prefix the value already starts with."""
+    v = _s(v).strip() or default
+    if v.lower().startswith(prefix.lower()):
+        v = v[len(prefix):].lstrip(" :")
+    return prefix + " " + v
+
+
 class _Ctx:
     def __init__(self, page):
         self.page, self.warnings, self.min_size = page, [], 99.0
@@ -83,13 +91,13 @@ def render(lab):
     pg.draw_rect(fitz.Rect(460, 45, 760, 330), color=None, fill=WHITE)
     labelart._veg(pg, fitz.Rect(470, 55, 500, 85), "non_veg" if lab.get("veg") == "non_veg" else "veg", WHITE)
     ctx.box((510, 52, 755, 100), brand, 34, pri if _lum(pri) < 0.7 else INK, True, what="brand name")
-    ctx.box((510, 100, 755, 114), _s(lab.get("category") or "NUTRACEUTICAL").upper(), 9, TEAL, True, what="category")
-    ctx.box((470, 118, 755, 146), lab.get("descriptor"), 8, INK, what="product name")
+    ctx.box((470, 100, 755, 118), _s(lab.get("category") or "NUTRACEUTICAL").upper(), 13, TEAL, True, what="category")
+    ctx.box((470, 122, 755, 152), lab.get("descriptor"), 10, INK, what="product name")
     claims = [_s(c) for c in (lab.get("claims") or []) if _s(c).strip()]
     if claims:
         ctx.box((470, 154, 755, 250), "\n".join(claims), 11, pri if _lum(pri) < 0.7 else INK, True, what="front claims")
     ctx.box((470, 270, 755, 322), lab.get("target_group"), 9, INK, True, what="target group")
-    ctx.box((462, 340, 760, 362), "Net Quantity: " + _s(lab.get("net_quantity") or "[ ]"), 11, on_pri, True, what="net quantity")
+    ctx.box((462, 340, 760, 362), _pre("Net Quantity:", lab.get("net_quantity"), "[ ]"), 11, on_pri, True, what="net quantity")
 
     # ------------------------------------------------------------ back panel
     nut = lab.get("nutrition") or {}
@@ -98,13 +106,13 @@ def render(lab):
     rowh = 10.5 if len(rows) <= 22 else (9.5 if len(rows) <= 26 else 8.5)
     y = ctx.table(10, 21, [104, 42, 30], rows, 6.2, rowh)
     ctx.box((10, y + 2, 186, y + 34), nut.get("footnote") or "* RDA per ICMR-NIN 2020 for an average adult.", 5.8, INK, what="nutrition footnote")
-    ctx.box((192, 6, 322, 112), "Ingredients: " + _s(lab.get("ingredients")), 6.8, INK, what="ingredients")
+    ctx.box((192, 6, 322, 112), _pre("Ingredients:", lab.get("ingredients")), 6.8, INK, what="ingredients")
     stm = [_s(x) for x in (lab.get("statements") or []) if _s(x).strip()]
     head = [x for x in stm if "NOT FOR MEDICINAL USE" in x.upper()]
     rest = [x for x in stm if x not in head]
     if head:
         ctx.box((192, 116, 322, 132), head[0], 7.5, INK, True, what="NOT FOR MEDICINAL USE")
-    ctx.box((192, 134, 322, 262), "\n".join(rest + ([_s(lab.get("storage"))] if lab.get("storage") else [])), 6.6, INK, what="statements")
+    ctx.box((192, 134, 322, 254), "\n".join(rest + ([_s(lab.get("storage"))] if lab.get("storage") else [])), 6.6, INK, what="statements")
     legal = "\n".join(x for x in (_s(lab.get("manufacturer")), _s(lab.get("marketer")), _s(lab.get("consumer_care"))) if x)
     ctx.box((10, 268, 232, 424), legal, 6.6, INK, what="manufacturer and marketer")
     pg.draw_rect(fitz.Rect(240, 268, 322, 282), color=INK, width=0.6)

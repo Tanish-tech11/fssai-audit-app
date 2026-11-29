@@ -258,6 +258,12 @@ def _s(v):
     return "" if v is None else str(v)
 
 
+def _real(v):
+    """A name that is really given: blank and placeholder values ('-', 'product', 'n/a') count as not given."""
+    v = _s(v).strip()
+    return "" if v.lower() in ("", "-", "--", "n/a", "na", "none", "product", "client", "[ ]") else v
+
+
 def _rows(rows, n):
     out = []
     for r in rows or []:
@@ -268,8 +274,8 @@ def _rows(rows, n):
 
 def normalize(data, product, client, audit_date):
     d = _clean(data)
-    d["product"] = _s(d.get("product")) or product or "Product"
-    d["client"] = _s(d.get("client")) or client or ""
+    d["product"] = _real(d.get("product")) or _real(product) or "Product"
+    d["client"] = _real(d.get("client")) or _real(client)
     d["audit_date"] = audit_date
     d["identification"] = _rows(d.get("identification"), 2)
     d["executive"] = _s(d.get("executive"))
