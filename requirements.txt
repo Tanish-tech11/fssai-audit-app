@@ -6,3 +6,4 @@ openpyxl
 pymupdf
 pillow
 reportlab
+mcp>=2.4,<3

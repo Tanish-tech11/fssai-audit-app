@@ -13,6 +13,9 @@ try:
 except ImportError:
     import fitz
 
+# The reference workbook is published as extracted sheet text under this same name.
+REFERENCE_NAME = "06_reference_data.xlsx"
+
 SYSTEM = """You maintain the engine files of an FSSAI nutraceutical label audit skill and its control ledger. You are given a newly notified instrument, the current engine files and the current control ledger rows. Propose only the changes the instrument itself supports.
 Rules:
 1. The latest text is the only text. Replace the old wording in place. Do not leave notes about what was changed, dated history or earlier versions inside an engine file.

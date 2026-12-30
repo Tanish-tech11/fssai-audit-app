@@ -122,11 +122,17 @@ def _order(p):
 @st.cache_resource
 def load_skill(stamp=""):
     texts = {p.name: p.read_text(encoding="utf-8", errors="ignore") for p in SKILL_DIR.glob("*.md")}
+    xl_override = None
     if stamp and db():
-        texts.update(updates.skill_overlay(db()))  # engine files changed through APPLY
+        overlay = updates.skill_overlay(db())  # engine files changed through APPLY or the Cowork connector
+        xl_override = overlay.pop(updates.REFERENCE_NAME, None)
+        texts.update(overlay)
     parts = [(n, texts[n]) for n in sorted(texts, key=_order) if n not in EXCLUDE]
-    xl = SKILL_DIR / "06_reference_data.xlsx"
-    if xl.exists() and xl.name not in EXCLUDE:
+    xl = SKILL_DIR / updates.REFERENCE_NAME
+    if xl_override is not None:
+        if xl.name not in EXCLUDE:  # reference data published as current version in Supabase
+            parts.append((xl.name, xl_override))
+    elif xl.exists() and xl.name not in EXCLUDE:
         try:
             import openpyxl
             wb = openpyxl.load_workbook(xl, read_only=True, data_only=True)
@@ -138,9 +144,9 @@ def load_skill(stamp=""):
                 for row in ws.iter_rows(values_only=True):
                     if any(c is not None for c in row):
                         out.append(" | ".join("" if c is None else str(c) for c in row))
-            parts.append(("06_reference_data.xlsx", "\n".join(out)))
+            parts.append((xl.name, "\n".join(out)))
         except Exception as e:  # keep app alive even if the sheet is odd
-            parts.append(("06_reference_data.xlsx", f"[could not be read: {e}]"))
+            parts.append((xl.name, f"[could not be read: {e}]"))
     text = "\n\n".join(f"=== FILE: {n} ===\n{t}" for n, t in parts)
     return text, [(n, len(t)) for n, t in parts]
 
@@ -399,12 +405,15 @@ def call_claude(system, content, ph, live, effort=None):
     return buf, final.stop_reason
 
 
-def save_history(report, docx_bytes, product, client_name, audit_date, files):
+def save_history(report, docx_bytes, product, client_name, audit_date, files, engine_stamp=None):
     d = db()
     if not d:
         return
     row = {"username": st.session_state["user"], "client": client_name, "product": product,
            "audit_date": audit_date.isoformat(), "files": ", ".join(getattr(f, "name", f) for f in files), "report": report}
+    stamp = engine_stamp if engine_stamp is not None else st.session_state.get("engine_stamp", "")
+    if stamp:
+        row["engine_stamp"] = str(stamp)
     try:
         if docx_bytes:
             path = f"{st.session_state['user']}/{datetime.datetime.now():%Y%m%d_%H%M%S}.docx"
@@ -412,15 +421,23 @@ def save_history(report, docx_bytes, product, client_name, audit_date, files):
             row["docx_path"] = path
     except Exception:
         row.pop("docx_path", None)
-    try:
+    last = None
+    for _ in range(3):  # retry without optional columns the table may not have yet
         try:
             d.table("audits").insert(row).execute()
-        except Exception:
-            row.pop("docx_path", None)
-            d.table("audits").insert(row).execute()
-        st.success("Report saved to History.")
-    except Exception as e:
-        st.warning(f"Report could not be saved to History: {e}")
+            st.success("Report saved to History.")
+            return
+        except Exception as e:
+            last = e
+            removed = False
+            for k in ("engine_stamp", "docx_path"):
+                if k in row:
+                    row.pop(k)
+                    removed = True
+                    break
+            if not removed:
+                break
+    st.warning(f"Report could not be saved to History: {last}")
 
 
 def file_blocks(blobs):
@@ -527,7 +544,8 @@ def finish_full(data, warn, pdf, work, meta, blobs, label, skill_text=None, with
         "rows": [{"Sr.": f["n"], "Severity": f["sev"], "Page": f["page"], "As printed": f["printed"],
                   "Deficiency": f["deficiency"], "Provision": f["prov"], "Correction": f["fix"],
                   "Library": f.get("lib_status", ""), "Box": f["box_source"]} for f in d["findings"]],
-        "executive": d["executive"], "libnote": info["note"], "warn": warn, "revnote": revnote}
+        "executive": d["executive"], "libnote": info["note"], "warn": warn, "revnote": revnote,
+        "engine": st.session_state.get("engine_stamp", "")}
     save_history(fullreport.summary_markdown(d), docx_bytes, label, meta["client"], meta["date"], [n for n, _ in blobs])
 
 
@@ -599,7 +617,8 @@ def finish_newlabel(spec, meta, names, case_text, warn):
     st.session_state["newlabel"] = {
         "spec": spec, "pdf": pdf_bytes, "png": pngs, "docx": docx_bytes, "md": md, "warnings": warns, "warn": warn,
         "name": re.sub(r"[^A-Za-z0-9_-]+", "_", meta.get("product") or "label") + "_New_Label",
-        "case_text": case_text, "rows": spec.get("case_review", {}).get("composition_findings") or []}
+        "case_text": case_text, "rows": spec.get("case_review", {}).get("composition_findings") or [],
+        "engine": st.session_state.get("engine_stamp", "")}
     st.session_state["blobs"], st.session_state["meta"], st.session_state["names"] = [], meta, names
     save_history(md, docx_bytes, (meta.get("product") or "label") + " (new label)", meta.get("client"), meta.get("date"), names)
 
@@ -899,6 +918,8 @@ def page_audit(skill_text, est_tokens):
     nl = st.session_state.get("newlabel")
     if nl:
         st.download_button("Download Word report", nl["docx"], f"{nl['name']}.docx", DOCX_MT, type="primary")
+        if nl.get("engine"):
+            st.caption(f"Engine version stamp: {nl['engine']}")
         if nl.get("warn"):
             st.warning(nl["warn"])
         t_cr, t_lb = st.tabs(["Case review", "New label"])
@@ -930,6 +951,8 @@ def page_audit(skill_text, est_tokens):
             st.write(r["executive"])
             st.markdown("**Deficiency schedule**")
             st.caption(r.get("libnote") or "Library check not run (no library loaded).")
+            if r.get("engine"):
+                st.caption(f"Engine version stamp: {r['engine']}")
             st.dataframe(r["rows"], width="stretch")
             st.caption("Box: text = found on the label; estimate = placed from the model's estimate, check it in the Word report.")
         with t_mark:
@@ -1037,7 +1060,9 @@ def main():
         return
     st.markdown(CSS, unsafe_allow_html=True)
     user, role = st.session_state["user"], st.session_state["role"]
-    skill_text, sizes = load_skill(updates.skill_stamp(db()) if db() else "")
+    stamp = updates.skill_stamp(db()) if db() else ""
+    st.session_state["engine_stamp"] = stamp
+    skill_text, sizes = load_skill(stamp)
     est_tokens = int(len(skill_text) / 3.2)
     pages = ["New audit"]
     if db():

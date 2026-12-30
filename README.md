@@ -10,7 +10,7 @@ $env:ANTHROPIC_API_KEY="your_key"
 $env:APP_USERS="admin:Test12345"
 $env:ADMIN_USERS="admin"
 streamlit run app.py
-```ssssssssssss
+```
 If "streamlit is not recognized", use `python -m streamlit run app.py`. These settings last only for that terminal window. The app does not read a .env file by itself.
 
 ## Deploy online (Render)
@@ -25,3 +25,4 @@ If "streamlit is not recognized", use `python -m streamlit run app.py`. These se
 - Never put the API key in the repository or the zip.
 - Admin users see the skill file sizes and approximate token count in the sidebar. If the count exceeds the limit, put the large file names in `EXCLUDE_FILES`.
 - To change users, edit `APP_USERS` in Render. It redeploys.
+- Cowork/Claude desktop se rule/regulation changes publish karne ke liye `COWORK_SETUP.md` follow karo (MCP connector `mcp_server.py`, Render par alag web service).
