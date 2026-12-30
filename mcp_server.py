@@ -45,14 +45,19 @@ MAX_PDF_BYTES = 40 * 1024 * 1024
 mcp = MCPServer(
     name="FASSI Publisher",
     instructions=(
-        "Tools to publish changes from this Claude Cowork project into the FASSI Label Audit web app "
-        "used by the client's employees. When the user asks to change a rule or regulation: (1) produce "
-        "the complete updated engine file text, and (2) when the user says to update/publish to the app, "
-        "call publish_skill_file for that file, or publish_reference_data for the reference data sheet. "
-        "For a new regulation PDF given by URL, use add_instrument_from_url then draft_update/apply_update. "
-        "For ledger changes use update_ledger_cell or add_ledger_row. Always pass a short note describing "
-        "the change. Publishing creates a new version and writes the change log; employees get the new "
-        "version on their next page load. Ask before overwriting content if the user did not say to publish."
+        "Tools to send rule/regulation changes from this Claude Cowork project to the FASSI Label Audit "
+        "web app used by the client's employees. Every publish is a PENDING PROPOSAL: an admin must approve "
+        "it in the app (Updates and ledger -> Engine files) before employees see it. Workflow: call "
+        "get_skill_file to read the current text AND its version; edit that text; then when the user says "
+        "to publish, call publish_skill_file with base_version set to the version get_skill_file returned "
+        "(or publish_reference_data for 06_reference_data.xlsx, or edit_skill_file for a small replacement). "
+        "If the tool reports a version conflict, call get_skill_file again and redo the edit on the new text. "
+        "Large changes (under half or over twice the current size) need allow_large_change=True with a note "
+        "explaining why. For a new regulation PDF given by URL, use add_instrument_from_url, then "
+        "draft_update, show the user the proposal, and only after the user confirms call apply_update with "
+        "confirm=True and the three explicit index lists. For ledger changes use update_ledger_cell or "
+        "add_ledger_row. Always pass a short note describing the change. Never invent a rule, date, page or "
+        "licence number. Do not say a change is live until it has been approved or applied."
     ),
 )
 
@@ -78,6 +83,12 @@ def _order(name):
     return (int(m.group(1)), m.group(2)) if m else (999, name)
 
 
+def _known_files():
+    names = {p.name for p in SKILL_DIR.glob("*.md")}
+    names.add(updates.REFERENCE_NAME)
+    return names
+
+
 def _clean_name(file_name, allow_xlsx=True):
     name = (file_name or "").strip()
     if (
@@ -90,6 +101,9 @@ def _clean_name(file_name, allow_xlsx=True):
         )
     if name.endswith(".xlsx") and (not allow_xlsx or name != updates.REFERENCE_NAME):
         raise ValueError("The only .xlsx file allowed is 06_reference_data.xlsx (published as sheet text).")
+    allowed = _known_files()
+    if name not in allowed:
+        raise ValueError(f"Unknown engine file: {name}. Allowed files: {', '.join(sorted(allowed))}")
     return name
 
 
@@ -112,20 +126,17 @@ def _reference_text_from_disk():
 
 
 def _current_version(sb, name):
-    try:
-        r = (
-            sb.table("skill_versions")
-            .select("version,created_at,created_by,note")
-            .eq("file_name", name)
-            .eq("is_current", True)
-            .order("id", desc=True)
-            .limit(1)
-            .execute()
-            .data
-        )
-        return r[0] if r else None
-    except Exception:
-        return None
+    r = (
+        sb.table("skill_versions")
+        .select("version,created_at,created_by,note")
+        .eq("file_name", name)
+        .eq("is_current", True)
+        .order("id", desc=True)
+        .limit(1)
+        .execute()
+        .data
+    )
+    return r[0] if r else None
 
 
 def _engine_texts(sb):
@@ -137,7 +148,24 @@ def _engine_texts(sb):
     return texts
 
 
-def _publish(name, content, note):
+def _diff_stats(old, new):
+    import difflib
+    a, b = old.splitlines(), new.splitlines()
+    added = removed = 0
+    for line in difflib.ndiff(a, b):
+        if line.startswith("+ "):
+            added += 1
+        elif line.startswith("- "):
+            removed += 1
+    return {
+        "chars_current": len(old), "chars_proposed": len(new),
+        "lines_current": len(a), "lines_proposed": len(b),
+        "lines_added": added, "lines_removed": removed,
+    }
+
+
+def _propose(name, content, note, base_version="", allow_large_change=False):
+    """Create a PENDING proposal for admin approval. Never publishes directly."""
     sb = _sb()
     name = _clean_name(name)
     if not isinstance(content, str) or not content.strip():
@@ -145,26 +173,24 @@ def _publish(name, content, note):
     content = content.replace("\r\n", "\n").replace("\r", "\n")
     if len(content) > MAX_TEXT:
         raise ValueError(f"content is too long ({len(content):,} characters; limit {MAX_TEXT:,}).")
-    texts = _engine_texts(sb)
-    old = texts.get(name)
-    if old is not None and old.strip() == content.strip():
-        return {
-            "changed": False,
-            "file": name,
-            "message": "No change: the new content is identical to the current version.",
-        }
-    note = (note or "").strip() or "Published from Claude Cowork"
-    ver = updates.save_version(sb, name, content, ACTOR, note, None, str(SKILL_DIR))
-    updates.log_change(
-        sb, ACTOR, None, "PUBLISH", name, f"Published via Cowork connector: {note}",
-        {"version": ver, "chars": len(content)},
+    old = _engine_texts(sb).get(name, "")
+    res = updates.propose_version(
+        sb, name, content, ACTOR, note, base_version, str(SKILL_DIR),
+        allow_large_change=bool(allow_large_change),
     )
+    if not res.get("changed"):
+        return {"changed": False, "file": name, "version": res.get("version"),
+                "message": "No change: the proposed content is identical to the current version."}
     return {
         "changed": True,
+        "status": "pending_approval",
+        "proposal_id": res["proposal_id"],
         "file": name,
-        "version": ver,
-        "engine_stamp": updates.skill_stamp(sb),
-        "message": f"Published {name} as version {ver}. Employees get it on their next page load.",
+        "base_version": res["base_version"],
+        "diff": _diff_stats(old, content),
+        "message": (f"Proposal #{res['proposal_id']} saved for {name}. It is NOT live yet. An admin must approve "
+                    "it in the FASSI app: Updates and ledger -> Engine files -> Approve and publish. "
+                    "Employees get it on their next page load after approval."),
     }
 
 
@@ -185,6 +211,7 @@ def _proposal_summary(prop):
     for i, e in enumerate(prop.get("skill_edits") or []):
         se.append({
             "index": i, "file": e.get("file"), "ok": bool(e.get("_ok")),
+            "applied": bool(e.get("_applied")),
             "problem": e.get("_problem") or "", "reason": e.get("reason") or "",
             "old_preview": str(e.get("old_str") or "")[:300],
             "new_preview": str(e.get("new_str") or "")[:300],
@@ -194,14 +221,15 @@ def _proposal_summary(prop):
         lu.append({
             "index": i, "sheet": u.get("sheet"), "row_no": u.get("row_no"), "column": u.get("column"),
             "new_value": str(u.get("new_value", ""))[:200], "ok": bool(u.get("_ok")),
+            "applied": bool(u.get("_applied")),
             "problem": u.get("_problem") or "", "reason": u.get("reason") or "",
         })
     ln = []
     for i, u in enumerate(prop.get("ledger_new_rows") or []):
         ln.append({
             "index": i, "sheet": u.get("sheet"), "data": u.get("data") or {},
-            "ok": bool(u.get("_ok")), "problem": u.get("_problem") or "",
-            "reason": u.get("reason") or "",
+            "ok": bool(u.get("_ok")), "applied": bool(u.get("_applied")),
+            "problem": u.get("_problem") or "", "reason": u.get("reason") or "",
         })
     return {
         "summary": prop.get("summary", ""),
@@ -249,9 +277,14 @@ def get_status() -> dict:
         )
     except Exception:
         recent = []
+    try:
+        pending = updates.list_proposals(sb, "pending")
+    except Exception as e:
+        pending = [{"error": str(e)}]
     return {
         "engine_stamp": updates.skill_stamp(sb),
         "engine_files": files,
+        "pending_proposals": pending,
         "library": library,
         "ledger": ledger,
         "recent_changes": recent,
@@ -279,15 +312,34 @@ def get_skill_file(file_name: str) -> dict:
 
 
 @mcp.tool()
-def publish_skill_file(file_name: str, content: str, note: str = "") -> dict:
-    """Publish a changed engine markdown file (for example 01_provisions.md, 02_schedules.md, 03_checklist.md) to the FASSI web app. Pass the COMPLETE new file text. Creates a new current version and logs the change; employees get it on their next page load. For the reference workbook use publish_reference_data instead."""
-    return _publish(file_name, content, note)
+def publish_skill_file(file_name: str, content: str, note: str = "", base_version: str = "", allow_large_change: bool = False) -> dict:
+    """Submit a changed engine markdown file (for example 01_provisions.md, 02_schedules.md, 03_checklist.md) as a PENDING PROPOSAL for admin approval in the FASSI app. Pass the COMPLETE new file text and base_version equal to the version returned by get_skill_file (for example 'repository' or 2). It does NOT go live until an admin approves it in Updates and ledger -> Engine files. Call get_skill_file again if you get a version conflict. A change smaller than half or larger than twice the current size is blocked unless allow_large_change=True with a note explaining why. For the reference workbook use publish_reference_data instead."""
+    return _propose(file_name, content, note, base_version, allow_large_change)
 
 
 @mcp.tool()
-def publish_reference_data(content: str, note: str = "") -> dict:
-    """Publish the complete text of the reference data workbook (06_reference_data.xlsx) to the FASSI web app. Use the same text format the app uses: a line '## Sheet: <name>' before each sheet, then one row per line with cells separated by ' | '. Creates a new current version."""
-    return _publish(updates.REFERENCE_NAME, content, note)
+def publish_reference_data(content: str, note: str = "", base_version: str = "", allow_large_change: bool = False) -> dict:
+    """Submit the complete text of the reference data workbook (06_reference_data.xlsx) as a PENDING PROPOSAL for admin approval. Use the same text format the app uses: a line '## Sheet: <name>' before each sheet, then one row per line with cells separated by ' | '. Pass base_version from get_skill_file('06_reference_data.xlsx'). It goes live only after an admin approves it in Updates and ledger -> Engine files."""
+    return _propose(updates.REFERENCE_NAME, content, note, base_version, allow_large_change)
+
+
+@mcp.tool()
+def edit_skill_file(file_name: str, old_text: str, new_text: str, note: str = "", base_version: str = "") -> dict:
+    """Submit a small replacement in one engine .md file as a PENDING PROPOSAL without resending the whole file. old_text must occur exactly once; it is replaced by new_text. To add text, include old_text inside new_text. Pass base_version from get_skill_file. The change goes live only after admin approval."""
+    sb = _sb()
+    name = _clean_name(file_name, allow_xlsx=False)
+    text = _engine_texts(sb).get(name)
+    if text is None:
+        raise ValueError(f"Unknown engine file: {name}")
+    old = (old_text or "").replace("\r\n", "\n").replace("\r", "\n")
+    new = (new_text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not old:
+        raise ValueError("old_text must not be empty.")
+    count = text.count(old)
+    if count != 1:
+        raise ValueError(f"old_text must occur exactly once; found {count} times.")
+    return _propose(name, text.replace(old, new, 1), note, base_version)
+
 
 
 @mcp.tool()
@@ -305,7 +357,7 @@ def list_skill_versions(file_name: str) -> dict:
 
 @mcp.tool()
 def restore_skill_version(file_name: str, version: int) -> dict:
-    """Restore an earlier published version of one engine file as a new current version."""
+    """Submit a restore of an earlier published version of one engine file as a PENDING PROPOSAL for admin approval."""
     sb = _sb()
     name = _clean_name(file_name)
     rows = (
@@ -315,19 +367,9 @@ def restore_skill_version(file_name: str, version: int) -> dict:
     )
     if not rows:
         raise ValueError(f"{name} version {version} was not found.")
-    ver = updates.save_version(
-        sb, name, rows[0]["content"], ACTOR,
-        f"Restored version {version} from Claude Cowork", None, str(SKILL_DIR),
-    )
-    updates.log_change(
-        sb, ACTOR, None, "RESTORE", name,
-        f"Restored version {version} via connector as version {ver}",
-    )
-    return {
-        "changed": True, "file": name, "version": ver,
-        "engine_stamp": updates.skill_stamp(sb),
-        "message": f"Restored {name} to version {version} as new version {ver}.",
-    }
+    cur = updates.current_version(sb, name)
+    return _propose(name, rows[0]["content"], f"Restore version {version} from Claude Cowork",
+                    base_version=str(cur), allow_large_change=True)
 
 
 @mcp.tool()
@@ -490,10 +532,16 @@ def draft_update(inbox_id: int) -> dict:
 
 
 @mcp.tool()
-def apply_update(inbox_id: int, approve_note: str = "", skill_edit_indices: list[int] | None = None, ledger_update_indices: list[int] | None = None, ledger_new_row_indices: list[int] | None = None) -> dict:
-    """Apply a proposed update from the updates inbox: files the PDF in the library, publishes the engine file edits and updates ledger rows, then logs it. If no index lists are given, all valid proposed changes are applied. If no proposal exists yet it is drafted first."""
+def apply_update(inbox_id: int, confirm: bool = False, approve_note: str = "", skill_edit_indices: list[int] | None = None, ledger_update_indices: list[int] | None = None, ledger_new_row_indices: list[int] | None = None) -> dict:
+    """Apply an already DRAFTED proposal from the updates inbox. First call draft_update, show the user the proposal summary, and only after the user confirms call this with confirm=True and ALL THREE index lists (use [] for a category with nothing selected). It files the PDF in the library, publishes the engine edits and updates ledger rows. Nothing is auto-drafted here. If a step fails, the item stays pending and calling again resumes safely without duplicates."""
     sb = _sb()
     iid = int(inbox_id)
+    if not confirm:
+        raise ValueError("confirm=True is required. Show the draft_update proposal to the user first, then call "
+                         "apply_update again after the user confirms.")
+    if skill_edit_indices is None or ledger_update_indices is None or ledger_new_row_indices is None:
+        raise ValueError("Pass all three lists explicitly: skill_edit_indices, ledger_update_indices and "
+                         "ledger_new_row_indices (use [] for none).")
     rows = sb.table("updates_inbox").select("*").eq("id", iid).execute().data
     if not rows:
         raise ValueError(f"Inbox item {iid} was not found.")
@@ -504,8 +552,8 @@ def apply_update(inbox_id: int, approve_note: str = "", skill_edit_indices: list
         raise ValueError("This instrument is routed FMCG only and does not go into this engine.")
     prop = row.get("proposal")
     if not isinstance(prop, dict):
-        ctx = {"api_key": _api_key(), "model": MODEL, "skill_dir": str(SKILL_DIR)}
-        prop = updates.draft(sb, iid, ctx)
+        raise ValueError(f"No drafted proposal exists for inbox item {iid}. Call draft_update({iid}) first, show "
+                         "the user the proposal, and only then call apply_update with confirm=True.")
     for key in ("skill_edits", "ledger_updates", "ledger_new_rows"):
         prop.setdefault(key, [])
     items = prop["skill_edits"] + prop["ledger_updates"] + prop["ledger_new_rows"]
@@ -513,24 +561,35 @@ def apply_update(inbox_id: int, approve_note: str = "", skill_edit_indices: list
         prop = updates.validate(sb, prop, str(SKILL_DIR))
         sb.table("updates_inbox").update({"proposal": prop}).eq("id", iid).execute()
 
-    def pick(ids, lst):
-        valid = [i for i, e in enumerate(lst) if e.get("_ok")]
-        if ids is None:
-            return valid
-        wanted = _ints(ids) or []
-        return [i for i in wanted if i in valid]
+    def pick(ids, lst, label):
+        wanted = _ints(ids)
+        if wanted is None:
+            raise ValueError(f"{label} must be a list of index numbers (use [] for none).")
+        selectable = [i for i, e in enumerate(lst) if e.get("_ok") or e.get("_applied")]
+        bad = [i for i in wanted if i not in selectable]
+        if bad:
+            raise ValueError(f"{label} has invalid or non-selectable indices {bad}. Selectable indices: {selectable}.")
+        return wanted
 
-    ed = pick(skill_edit_indices, prop["skill_edits"])
-    lu = pick(ledger_update_indices, prop["ledger_updates"])
-    ln = pick(ledger_new_row_indices, prop["ledger_new_rows"])
+    ed = pick(skill_edit_indices, prop["skill_edits"], "skill_edit_indices")
+    lu = pick(ledger_update_indices, prop["ledger_updates"], "ledger_update_indices")
+    ln = pick(ledger_new_row_indices, prop["ledger_new_rows"], "ledger_new_row_indices")
     note = (approve_note or "").strip() or "Applied from Claude Cowork connector"
     res = updates.apply_update(sb, row, prop, ed, lu, ln, ACTOR, note, str(SKILL_DIR))
-    return {
+    out = {
         "inbox_id": iid,
-        "applied": res,
-        "engine_stamp": updates.skill_stamp(sb),
-        "message": "Applied. Employees get the new engine version on their next page load.",
+        "ok": bool(res.get("ok")),
+        "applied": res.get("messages") or [],
+        "errors": res.get("errors") or [],
+        "engine_stamp": updates.skill_stamp(sb) if res.get("ok") else None,
     }
+    out["message"] = (
+        "Applied. Employees get the new engine version on their next page load."
+        if out["ok"] else
+        "Incomplete: some steps failed. The inbox item is still pending. Fix the cause and call apply_update "
+        "again with the same indices (already applied steps are skipped safely)."
+    )
+    return out
 
 
 # ------------------------------------------------------------------ HTTP app with bearer-token gate
@@ -540,12 +599,10 @@ class _Gate(BaseHTTPMiddleware):
             return JSONResponse({"ok": True, "service": "fassi-publisher"})
         auth = request.headers.get("authorization", "")
         api_key = request.headers.get("x-api-key", "")
-        query_token = request.query_params.get("token", "")
         expected = f"Bearer {TOKEN}"
         ok = bool(TOKEN) and (
             hmac.compare_digest(auth, expected)
             or hmac.compare_digest(api_key, TOKEN)
-            or hmac.compare_digest(query_token, TOKEN)
         )
         if not ok:
             return JSONResponse(
@@ -575,7 +632,8 @@ def main():
         raise SystemExit("MCP_TOKEN is not set. Set a long random secret in the environment.")
     app = build_app()
     port = int(os.getenv("PORT", "8000"))
-    uvicorn.run(app, host="0.0.0.0", port=port, log_level="info")
+    # access_log=False: request URLs (even if a client sends one with sensitive query params) are not logged.
+    uvicorn.run(app, host="0.0.0.0", port=port, log_level="info", access_log=False)
 
 
 if __name__ == "__main__":

@@ -123,8 +123,10 @@ def _order(p):
 def load_skill(stamp=""):
     texts = {p.name: p.read_text(encoding="utf-8", errors="ignore") for p in SKILL_DIR.glob("*.md")}
     xl_override = None
-    if stamp and db():
-        overlay = updates.skill_overlay(db())  # engine files changed through APPLY or the Cowork connector
+    d = db()
+    if d is not None:
+        # Raises on a database failure so an old repository copy is never silently audited instead.
+        overlay = updates.skill_overlay(d)  # engine files changed through APPLY or the Cowork connector
         xl_override = overlay.pop(updates.REFERENCE_NAME, None)
         texts.update(overlay)
     parts = [(n, texts[n]) for n in sorted(texts, key=_order) if n not in EXCLUDE]
@@ -160,8 +162,8 @@ def db():
     try:
         from supabase import create_client
         return create_client(url, key)
-    except Exception:
-        return None
+    except Exception as e:
+        raise RuntimeError(f"Supabase is configured but the database client could not be created: {e}") from e
 
 
 def hash_pw(pw: str, salt: str) -> str:
@@ -202,7 +204,13 @@ def login():
         return True
     st.markdown(CSS, unsafe_allow_html=True)
     header(True)
-    if not db() and not env_users():
+    try:
+        d = db()
+    except Exception as e:
+        st.error("The database is not reachable. Please try again or contact the administrator.")
+        st.caption(str(e))
+        return False
+    if not d and not env_users():
         st.error("No users configured. The admin must set APP_USERS (or the Supabase settings).")
         return False
     with st.form("login"):
@@ -1060,9 +1068,32 @@ def main():
         return
     st.markdown(CSS, unsafe_allow_html=True)
     user, role = st.session_state["user"], st.session_state["role"]
-    stamp = updates.skill_stamp(db()) if db() else ""
+    d = db()
+    stamp = ""
+    if d is not None:
+        try:
+            stamp = updates.skill_stamp(d)
+        except Exception as e:
+            st.error("The published audit rules could not be loaded from the database. Auditing is stopped so "
+                     "that an old version of the rules is not used. Please retry; if it keeps failing, check "
+                     "the Supabase connection.")
+            st.caption(str(e))
+            if st.button("Retry loading rules"):
+                st.cache_resource.clear()
+                st.rerun()
+            st.stop()
+    try:
+        skill_text, sizes = load_skill(stamp)
+    except Exception as e:
+        st.error("The published audit rules could not be loaded from the database. Auditing is stopped so that "
+                 "an old version of the rules is not used. Please retry; if it keeps failing, check the "
+                 "Supabase connection.")
+        st.caption(str(e))
+        if st.button("Retry loading rules"):
+            st.cache_resource.clear()
+            st.rerun()
+        st.stop()
     st.session_state["engine_stamp"] = stamp
-    skill_text, sizes = load_skill(stamp)
     est_tokens = int(len(skill_text) / 3.2)
     pages = ["New audit"]
     if db():

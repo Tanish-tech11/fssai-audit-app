@@ -65,22 +65,129 @@ def skill_stamp(sb):
     try:
         r = sb.table("skill_versions").select("id").eq("is_current", True).order("id", desc=True).limit(1).execute().data
         return str(r[0]["id"]) if r else ""
-    except Exception:
-        return ""
+    except Exception as e:
+        raise RuntimeError(f"Could not read the published engine version from the database: {e}") from e
 
 
 def skill_overlay(sb):
     try:
         rows = sb.table("skill_versions").select("file_name,content").eq("is_current", True).execute().data
         return {r["file_name"]: r["content"] for r in rows}
-    except Exception:
-        return {}
+    except Exception as e:
+        raise RuntimeError(f"Could not load published engine files from the database: {e}") from e
 
 
 def current_texts(sb, skill_dir):
     t = disk_texts(skill_dir)
     t.update(skill_overlay(sb))
     return t
+
+
+def current_version(sb, name):
+    """Current published version number for one engine file, or 'repository' if never published."""
+    try:
+        rows = (sb.table("skill_versions").select("version").eq("file_name", name)
+                .eq("is_current", True).order("version", desc=True).limit(1).execute().data)
+    except Exception as e:
+        raise RuntimeError(f"Could not read the current version of {name}: {e}") from e
+    return int(rows[0]["version"]) if rows else "repository"
+
+
+class PublishError(ValueError):
+    """A publish proposal cannot be accepted as given."""
+
+
+def propose_version(sb, name, content, user, note, base_version, skill_dir, allow_large_change=False):
+    """Validate a complete new file text and store it as a PENDING proposal for admin approval.
+
+    Nothing goes live here. The base_version check rejects edits made on an old text, and the
+    size guard blocks accidental truncation or massive overwrite unless explicitly allowed.
+    """
+    content = content.replace("\r\n", "\n").replace("\r", "\n")
+    base = "" if base_version is None else str(base_version).strip()
+    if not base:
+        raise PublishError("base_version is required. Call get_skill_file first and pass the version it returns "
+                           "(for example 'repository' or 2).")
+    cur = current_version(sb, name)
+    if base != str(cur):
+        raise PublishError(f"Version conflict for {name}: the edit was based on version {base}, but the current "
+                           f"version is {cur}. Call get_skill_file again and redo the change on the current text.")
+    texts = current_texts(sb, skill_dir)
+    old = texts.get(name)
+    if old is None:
+        raise PublishError(f"Unknown engine file: {name}")
+    if old.strip() == content.strip():
+        return {"changed": False, "file": name, "version": cur,
+                "message": "No change: the proposed content is identical to the current version."}
+    old_len, new_len = len(old), len(content)
+    if old.strip() and not allow_large_change:
+        ratio = new_len / max(old_len, 1)
+        if ratio < 0.5 or ratio > 2.0:
+            raise PublishError(f"Large change blocked for {name}: {old_len:,} characters -> {new_len:,} characters. "
+                               "If this is intentional, call again with allow_large_change=True and a short note "
+                               "explaining why.")
+    note = (note or "").strip()
+    if allow_large_change and not note:
+        raise PublishError("A note explaining the large change is required with allow_large_change=True.")
+    try:
+        row = sb.table("skill_proposals").insert({
+            "file_name": name, "base_version": str(cur), "content": content,
+            "note": note or "Published from Claude Cowork", "proposed_by": user, "status": "pending",
+        }).execute().data[0]
+    except Exception as e:
+        raise RuntimeError(f"Could not save the proposal. If the skill_proposals table does not exist, run "
+                           f"supabase_migrations.sql once in Supabase. Original error: {e}") from e
+    log_change(sb, user, None, "PROPOSE", name, f"Pending approval: {row.get('note') or ''}".strip(),
+               {"proposal_id": row["id"], "base_version": str(cur), "chars": new_len})
+    return {"changed": True, "pending": True, "proposal_id": row["id"], "file": name,
+            "base_version": str(cur), "chars": new_len}
+
+
+def list_proposals(sb, status="pending", include_content=False):
+    cols = "*" if include_content else "id,file_name,base_version,note,proposed_by,status,created_at"
+    q = sb.table("skill_proposals").select(cols)
+    if status:
+        q = q.eq("status", status)
+    return q.order("id", desc=True).limit(100).execute().data
+
+
+def approve_proposal(sb, proposal_id, user, note="", skill_dir="skills/fssai-label-audit"):
+    """Publish a pending proposal as a new current version. Only an admin approval reaches here."""
+    rows = sb.table("skill_proposals").select("*").eq("id", int(proposal_id)).execute().data
+    if not rows:
+        raise PublishError(f"Proposal {proposal_id} was not found.")
+    p = rows[0]
+    if p.get("status") != "pending":
+        raise PublishError(f"Proposal {proposal_id} is already {p.get('status')}.")
+    cur = current_version(sb, p["file_name"])
+    if str(cur) != str(p.get("base_version")):
+        raise PublishError(f"Proposal {proposal_id} is based on version {p.get('base_version')}, but "
+                           f"{p['file_name']} is now version {cur}. Reject it and ask for a new proposal on the "
+                           "current text.")
+    pnote = p.get("note") or "Approved proposal"
+    ver = save_version(sb, p["file_name"], p["content"], user,
+                       f"{pnote} (proposed by {p.get('proposed_by') or 'Cowork'})", None, skill_dir)
+    now = datetime.datetime.utcnow().isoformat()
+    sb.table("skill_proposals").update({"status": "approved", "decided_by": user, "decided_at": now,
+                                        "decision_note": (note or "").strip()}).eq("id", p["id"]).execute()
+    log_change(sb, user, None, "PUBLISH", p["file_name"], f"Approved Cowork proposal #{p['id']}: {pnote}",
+               {"proposal_id": p["id"], "version": ver, "proposed_by": p.get("proposed_by")})
+    return {"file": p["file_name"], "version": ver, "proposal_id": p["id"]}
+
+
+def reject_proposal(sb, proposal_id, user, note=""):
+    rows = sb.table("skill_proposals").select("*").eq("id", int(proposal_id)).execute().data
+    if not rows:
+        raise PublishError(f"Proposal {proposal_id} was not found.")
+    p = rows[0]
+    if p.get("status") != "pending":
+        raise PublishError(f"Proposal {proposal_id} is already {p.get('status')}.")
+    now = datetime.datetime.utcnow().isoformat()
+    sb.table("skill_proposals").update({"status": "rejected", "decided_by": user, "decided_at": now,
+                                        "decision_note": (note or "").strip()}).eq("id", p["id"]).execute()
+    log_change(sb, user, None, "REJECT", p["file_name"], f"Rejected Cowork proposal #{p['id']}: {p.get('note') or ''}".strip(),
+               {"proposal_id": p["id"], "proposed_by": p.get("proposed_by")})
+    return {"file": p["file_name"], "proposal_id": p["id"], "status": "rejected"}
 
 
 def log_change(sb, user, update_id, action, target, summary, detail=None):
@@ -118,9 +225,7 @@ def _cell(v):
 def import_ledger(sb, data, user):
     import openpyxl
     wb = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=True)
-    sb.table("ledger_rows").delete().neq("sheet", "__none__").execute()
-    sb.table("ledger_sheets").delete().neq("sheet", "__none__").execute()
-    n_rows = 0
+    sheets, n_rows = [], 0
     for pos, ws in enumerate(wb.worksheets):
         rows = [[_cell(c) for c in r] for r in ws.iter_rows(values_only=True) if any(_cell(c) for c in r)]
         if not rows:
@@ -130,12 +235,19 @@ def import_ledger(sb, data, user):
             h = h or f"col{i + 1}"
             seen[h] = seen.get(h, 0) + 1
             headers.append(h if seen[h] == 1 else f"{h} ({seen[h]})")
-        sb.table("ledger_sheets").insert({"sheet": ws.title, "headers": headers, "position": pos}).execute()
-        recs = [{"sheet": ws.title, "row_no": i, "data": dict(zip(headers, r))} for i, r in enumerate(rows[1:], 1)]
-        for k in range(0, len(recs), 200):
-            sb.table("ledger_rows").insert(recs[k:k + 200]).execute()
+        recs = [{"row_no": i, "data": dict(zip(headers, r))} for i, r in enumerate(rows[1:], 1)]
+        sheets.append({"sheet": ws.title, "headers": headers, "position": pos, "rows": recs})
         n_rows += len(recs)
-    log_change(sb, user, None, "LEDGER IMPORT", "control ledger", f"Imported {len(wb.worksheets)} sheets, {n_rows} rows")
+    if not sheets:
+        raise ValueError("The workbook has no non-empty sheets.")
+    # One RPC call = one transaction: either every sheet and row is replaced, or nothing changes.
+    try:
+        sb.rpc("replace_ledger", {"payload": sheets}).execute()
+    except Exception as e:
+        raise RuntimeError("Ledger was not imported and the old ledger is unchanged. The atomic replace_ledger "
+                           "function must exist in Supabase (run supabase_migrations.sql once). "
+                           f"Original error: {e}") from e
+    log_change(sb, user, None, "LEDGER IMPORT", "control ledger", f"Imported {len(sheets)} sheets, {n_rows} rows")
     return n_rows
 
 
@@ -250,63 +362,139 @@ def draft(sb, row_id, ctx):
 
 
 def apply_update(sb, row, prop, edit_ids, led_ids, new_ids, user, note, skill_dir):
-    out = []
+    """Apply a drafted proposal. Every step is retry-safe: progress markers are stored in the proposal
+    and each step checks the database before writing, so a failed attempt can be repeated without
+    duplicating rows or losing edits. The inbox item becomes 'applied' only when every step succeeded."""
+    out, errors = [], []
+    iid = row["id"]
+    for key in ("skill_edits", "ledger_updates", "ledger_new_rows"):
+        prop.setdefault(key, [])
+
+    def persist():
+        sb.table("updates_inbox").update({"proposal": prop}).eq("id", iid).execute()
+
     # 1. library
-    try:
-        data = sb.storage.from_("inbox").download(row["storage_path"])
-        f = prop.get("lib_file") or lib_path(row)
-        pages = pdf_pages(data)
-        sb.table("library_pages").delete().eq("file", f).execute()
-        recs = [{"file": f, "page": n, "text": t, "ocr": False} for n, t in pages]
-        for k in range(0, len(recs), 50):
-            sb.table("library_pages").insert(recs[k:k + 50]).execute()
-        sb.table("library_files").upsert({"file": f, "folder": "99_APPLIED", "pages": len(pages), "ocr_pages": 0,
-                                          "empty_pages": sum(1 for _, t in pages if len(t) < 20),
-                                          "sha1": hashlib.sha1(data).hexdigest()}).execute()
-        out.append(f"Filed in the library as {f} ({len(pages)} pages).")
-        log_change(sb, user, row["id"], "APPLY", f, "Instrument filed in the library")
-    except Exception as e:
-        out.append(f"Library filing failed: {e}")
+    if prop.get("_library_applied"):
+        out.append("Library filing was already completed (skipped).")
+    else:
+        try:
+            data = sb.storage.from_("inbox").download(row["storage_path"])
+            f = prop.get("lib_file") or lib_path(row)
+            pages = pdf_pages(data)
+            sb.table("library_pages").delete().eq("file", f).execute()
+            recs = [{"file": f, "page": n, "text": t, "ocr": False} for n, t in pages]
+            for k in range(0, len(recs), 50):
+                sb.table("library_pages").insert(recs[k:k + 50]).execute()
+            sb.table("library_files").upsert({"file": f, "folder": "99_APPLIED", "pages": len(pages), "ocr_pages": 0,
+                                              "empty_pages": sum(1 for _, t in pages if len(t) < 20),
+                                              "sha1": hashlib.sha1(data).hexdigest()}).execute()
+            prop["_library_applied"] = True
+            persist()
+            out.append(f"Filed in the library as {f} ({len(pages)} pages).")
+            log_change(sb, user, iid, "APPLY", f, "Instrument filed in the library")
+        except Exception as e:
+            errors.append(f"Library filing failed: {e}")
+
     # 2. engine files
-    texts = current_texts(sb, skill_dir)
-    by_file = {}
-    for i in edit_ids:
-        by_file.setdefault(prop["skill_edits"][i]["file"], []).append(prop["skill_edits"][i])
-    for fname, edits in by_file.items():
-        t, done = texts.get(fname), []
-        for e in edits:
-            if t is not None and t.count(e["old_str"]) == 1:
-                t = t.replace(e["old_str"], e["new_str"], 1)
-                done.append({k: e.get(k) for k in ("old_str", "new_str", "reason")})
-            else:
-                out.append(f"Skipped an edit in {fname}: the text was no longer found exactly once.")
-        if done:
-            ver = save_version(sb, fname, t, user, f"Update #{row['id']}: {row['title']}", row["id"], skill_dir)
-            log_change(sb, user, row["id"], "APPLY", fname, f"{len(done)} edit(s), now version {ver}", {"edits": done})
-            out.append(f"{fname}: {len(done)} edit(s), version {ver}.")
-    # 3. ledger
+    try:
+        texts = current_texts(sb, skill_dir)
+        by_file = {}
+        for i in edit_ids:
+            by_file.setdefault(prop["skill_edits"][i]["file"], []).append(prop["skill_edits"][i])
+        for fname, edits in by_file.items():
+            t = texts.get(fname)
+            if t is None:
+                errors.append(f"{fname}: file not found.")
+                continue
+            done, changed_marker = [], False
+            for e in edits:
+                if e.get("_applied"):
+                    continue
+                old, new = e.get("old_str", ""), e.get("new_str", "")
+                if old and t.count(old) == 1:
+                    t = t.replace(old, new, 1)
+                    done.append(e)
+                elif old and old not in t and new in t:
+                    # already present from an earlier partial attempt
+                    e["_applied"] = True
+                    changed_marker = True
+                else:
+                    errors.append(f"{fname}: an edit is no longer applicable (old text found {t.count(old)} times).")
+            if done:
+                try:
+                    ver = save_version(sb, fname, t, user, f"Update #{iid}: {row['title']}", iid, skill_dir)
+                    for e in done:
+                        e["_applied"] = True
+                    persist()
+                    log_change(sb, user, iid, "APPLY", fname, f"{len(done)} edit(s), now version {ver}",
+                               {"edits": [{k: e.get(k) for k in ("old_str", "new_str", "reason")} for e in done]})
+                    out.append(f"{fname}: {len(done)} edit(s), version {ver}.")
+                except Exception as e:
+                    errors.append(f"{fname}: could not save the new version: {e}")
+            elif changed_marker:
+                persist()
+    except Exception as e:
+        errors.append(f"Engine file update failed: {e}")
+
+    # 3. ledger updates (safe to repeat: the target value is checked first)
     for i in led_ids:
         u = prop["ledger_updates"][i]
-        r = sb.table("ledger_rows").select("data").eq("sheet", u["sheet"]).eq("row_no", u["row_no"]).execute().data
-        if r:
-            d = r[0]["data"]
+        if u.get("_applied"):
+            continue
+        try:
+            r = sb.table("ledger_rows").select("data").eq("sheet", u["sheet"]).eq("row_no", u["row_no"]).execute().data
+            if not r:
+                errors.append(f"Ledger {u['sheet']} row {u['row_no']} not found.")
+                continue
+            d = r[0]["data"] or {}
+            if str(d.get(u["column"], "")) == str(u["new_value"]):
+                u["_applied"] = True
+                persist()
+                continue
             before = d.get(u["column"], "")
             d[u["column"]] = str(u["new_value"])
             sb.table("ledger_rows").update({"data": d}).eq("sheet", u["sheet"]).eq("row_no", u["row_no"]).execute()
-            log_change(sb, user, row["id"], "APPLY", f"ledger {u['sheet']}#{u['row_no']}", f"{u['column']}: changed",
+            u["_applied"] = True
+            persist()
+            log_change(sb, user, iid, "APPLY", f"ledger {u['sheet']}#{u['row_no']}", f"{u['column']}: changed",
                        {"before": before, "after": str(u["new_value"]), "reason": u.get("reason")})
             out.append(f"Ledger {u['sheet']} row {u['row_no']}, {u['column']} updated.")
+        except Exception as e:
+            errors.append(f"Ledger {u['sheet']} row {u['row_no']}, {u['column']}: {e}")
+
+    # 4. ledger new rows (safe to repeat: identical existing row or _applied marker is skipped)
     for i in new_ids:
         u = prop["ledger_new_rows"][i]
-        last = sb.table("ledger_rows").select("row_no").eq("sheet", u["sheet"]).order("row_no", desc=True).limit(1).execute().data
-        sb.table("ledger_rows").insert({"sheet": u["sheet"], "row_no": (last[0]["row_no"] + 1) if last else 1,
-                                        "data": {k: str(v) for k, v in u["data"].items()}}).execute()
-        log_change(sb, user, row["id"], "APPLY", f"ledger {u['sheet']}", "New row added", {"data": u["data"], "reason": u.get("reason")})
-        out.append(f"Ledger {u['sheet']}: new row added.")
-    summary = " ".join(out)
-    sb.table("updates_inbox").update({"status": "applied", "decided_by": user, "decided_at": datetime.datetime.utcnow().isoformat(),
-                                      "decision_note": note, "applied_summary": summary}).eq("id", row["id"]).execute()
-    return out
+        if u.get("_applied"):
+            continue
+        try:
+            clean = {k: str(v) for k, v in u["data"].items()}
+            if any((r.get("data") or {}) == clean for r in _all(sb, "ledger_rows", "data", sheet=u["sheet"])):
+                u["_applied"] = True
+                persist()
+                out.append(f"Ledger {u['sheet']}: identical row already present (skipped).")
+                continue
+            last = sb.table("ledger_rows").select("row_no").eq("sheet", u["sheet"]).order("row_no", desc=True).limit(1).execute().data
+            row_no = (last[0]["row_no"] + 1) if last else 1
+            sb.table("ledger_rows").insert({"sheet": u["sheet"], "row_no": row_no, "data": clean}).execute()
+            u["_applied"], u["_row_no"] = True, row_no
+            persist()
+            log_change(sb, user, iid, "APPLY", f"ledger {u['sheet']}", "New row added",
+                       {"row_no": row_no, "data": clean, "reason": u.get("reason")})
+            out.append(f"Ledger {u['sheet']}: new row added (row {row_no}).")
+        except Exception as e:
+            errors.append(f"Ledger {u['sheet']} new row: {e}")
+
+    if errors:
+        summary = "Attempt incomplete: " + " | ".join(errors)
+        sb.table("updates_inbox").update({"status": "pending", "applied_summary": summary[:4000]}).eq("id", iid).execute()
+        log_change(sb, user, iid, "APPLY FAILED", row["title"], summary[:500], {"errors": errors, "done": out})
+    else:
+        summary = " ".join(out)
+        sb.table("updates_inbox").update({"status": "applied", "decided_by": user,
+                                          "decided_at": datetime.datetime.utcnow().isoformat(),
+                                          "decision_note": note, "applied_summary": summary}).eq("id", iid).execute()
+    return {"ok": not errors, "messages": out, "errors": errors}
 
 
 def decline(sb, row, user, note):
@@ -433,10 +621,15 @@ def _tab_inbox(sb, user, ctx):
                 full = sb.table("updates_inbox").select("*").eq("id", r["id"]).execute().data[0]
                 try:
                     res = apply_update(sb, full, prop, ed, lu, ln, user, note, ctx["skill_dir"])
-                    st.success("APPLIED. " + " ".join(res))
-                    st.rerun()
+                    if res.get("ok"):
+                        st.success("APPLIED. " + " ".join(res.get("messages") or []))
+                        st.rerun()
+                    else:
+                        st.error("APPLY incomplete. The item is still pending so it can be retried safely. "
+                                 + " | ".join(res.get("errors") or []))
+                        st.info(" ".join(res.get("messages") or []))
                 except Exception as e:
-                    st.error(f"APPLY stopped part way: {e}. Check the Change log tab for what was done.")
+                    st.error(f"APPLY failed: {e}. Check the Change log tab for what was done.")
             if c2.button("Decline", disabled=not ok, key=f"x{r['id']}"):
                 decline(sb, r, user, note)
                 st.rerun()
@@ -486,6 +679,54 @@ def _tab_files(sb, user, ctx):
     if not names:
         st.info("No engine files found.")
         return
+    st.markdown("**Pending proposals from Cowork (approval required)**")
+    try:
+        props = list_proposals(sb, "pending", include_content=True)
+    except Exception as e:
+        props = []
+        st.warning("Could not read pending proposals. Run supabase_migrations.sql once in Supabase if you "
+                   f"have not done it yet. ({e})")
+    if not props:
+        st.caption("No pending proposals.")
+    for p in props:
+        with st.expander(f"#{p['id']} | {p['file_name']} | {p.get('proposed_by') or ''} | "
+                         f"{str(p.get('created_at') or '')[:16]} | {p.get('note') or ''}", expanded=True):
+            try:
+                cur_ver = current_version(sb, p["file_name"])
+            except Exception as e:
+                cur_ver = f"error: {e}"
+            st.caption(f"Based on version: {p.get('base_version')} | Current version: {cur_ver} | "
+                       f"Proposed size: {len(p.get('content') or ''):,} chars")
+            cur_row = (sb.table("skill_versions").select("content").eq("file_name", p["file_name"])
+                       .eq("is_current", True).order("id", desc=True).limit(1).execute().data)
+            old_text = (cur_row[0]["content"] if cur_row
+                        else current_texts(sb, ctx["skill_dir"]).get(p["file_name"], ""))
+            new_text = p.get("content") or ""
+            import difflib
+            diff = list(difflib.unified_diff(old_text.splitlines(), new_text.splitlines(),
+                                             fromfile="current", tofile="proposed", lineterm="", n=2))
+            if diff:
+                st.code("\n".join(diff[:420])[:45000], language="diff")
+            else:
+                st.info("No line difference from the current text.")
+            with st.expander("Show the full proposed text"):
+                st.code(new_text[:80000], language=None)
+            dn = st.text_input("Decision note (optional)", key=f"pnote{p['id']}")
+            c1, c2 = st.columns(2)
+            if c1.button("Approve and publish", type="primary", key=f"papp{p['id']}"):
+                try:
+                    r = approve_proposal(sb, p["id"], user, dn, ctx["skill_dir"])
+                    st.success(f"Published {r['file']} as version {r['version']}. Employees get it on their next page load.")
+                    st.rerun()
+                except Exception as e:
+                    st.error(str(e))
+            if c2.button("Reject", key=f"prej{p['id']}"):
+                try:
+                    reject_proposal(sb, p["id"], user, dn)
+                    st.rerun()
+                except Exception as e:
+                    st.error(str(e))
+    st.divider()
     f = st.selectbox("Engine file", names)
     vers = sb.table("skill_versions").select("id,version,created_at,created_by,note,is_current").eq("file_name", f).order("version", desc=True).execute().data
     if vers:
