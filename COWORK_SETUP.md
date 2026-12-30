@@ -53,13 +53,11 @@ alter table audits add column if not exists engine_stamp text;
 
 ## Step 3: Claude desktop me connector add karo
 
-1. Claude desktop -> **Plugins** / Connectors -> **Find and add more plugins** (ya custom connector / "Add custom connector").
-2. Name: `FASSI Publisher`
-3. URL: `https://fassi-publisher.onrender.com/mcp`
-4. Auth / header:
-   - Agar header option mile: `Authorization: Bearer <MCP_TOKEN>` (ya `X-API-Key: <MCP_TOKEN>`).
-   - Agar UI sirf URL leta hai aur OAuth maangta hai (bearer header ka option nahi), to fallback: client ke PC par local stdio mode use karo:
-     `python mcp_server.py --stdio` ko Claude desktop MCP config me add karo (env me wahi SUPABASE/ANTHROPIC keys, `MCP_TOKEN` ki zaroorat nahi).
+1. Claude desktop -> **Plugins** / Connectors -> **Find and add more plugins** -> **Add custom connector**.
+2. Server URL: `https://<actual-service-url>/mcp?token=<MCP_TOKEN>` (query me token isliye ki is dialog me sirf URL field hota hai).
+   - Agar future me header/API key ka option mile to `Authorization: Bearer <MCP_TOKEN>` ya `X-API-Key: <MCP_TOKEN>` bhi chalta hai.
+   - Sirf URL wale dialog me `?token=` lagana zaroori hai. Token secret hai, is URL ko share mat karo.
+   - Fallback (agar query token bhi na chale): client ke PC par local stdio mode `python mcp_server.py --stdio` (env me SUPABASE/ANTHROPIC keys, `MCP_TOKEN` ki zaroorat nahi).
 
 5. Connect karo. Claude ko tools dikhne chahiye: `get_status`, `get_skill_file`, `publish_skill_file`, `publish_reference_data`, `list_skill_versions`, `restore_skill_version`, `search_library`, `get_ledger_sheet`, `update_ledger_cell`, `add_ledger_row`, `add_instrument_from_url`, `draft_update`, `apply_update`.
 

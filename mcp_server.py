@@ -540,9 +540,12 @@ class _Gate(BaseHTTPMiddleware):
             return JSONResponse({"ok": True, "service": "fassi-publisher"})
         auth = request.headers.get("authorization", "")
         api_key = request.headers.get("x-api-key", "")
+        query_token = request.query_params.get("token", "")
         expected = f"Bearer {TOKEN}"
         ok = bool(TOKEN) and (
-            hmac.compare_digest(auth, expected) or hmac.compare_digest(api_key, TOKEN)
+            hmac.compare_digest(auth, expected)
+            or hmac.compare_digest(api_key, TOKEN)
+            or hmac.compare_digest(query_token, TOKEN)
         )
         if not ok:
             return JSONResponse(
