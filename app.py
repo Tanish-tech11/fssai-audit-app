@@ -1,5 +1,5 @@
 """FSSAI Nutraceutical Label Audit - web app (Streamlit + Claude API)."""
-import base64, datetime, hashlib, hmac, io, json, os, re, secrets as pysecrets, tempfile
+import base64, datetime, hashlib, hmac, html, io, json, os, re, secrets as pysecrets, tempfile
 from pathlib import Path
 
 import anthropic
@@ -1103,22 +1103,27 @@ def render_panel(role, sizes, est_tokens, stamp=""):
   {ledger_body}
 </div>
 """
+    can_manage = role == "admin" and db()
+    show_inbox = can_manage
     last = ago(stt["scan"]) if stt.get("scan") else "not run yet"
     pending = f'<div class="kv" style="margin-top:8px;border-top:1px solid #efebe1;padding-top:8px"><span>Waiting for review</span><b>{stt["pending"]} items</b></div>' if stt.get("pending") else ""
     scan = f"""
-<div class="rcard">
+<div class="rcard{' scan' if show_inbox else ''}">
   <div class="rcard-head"><div class="rcard-title"><svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.6"/><path d="M12 7.5V12l3 2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Weekly scan</div></div>
   <div class="sub" style="margin-top:0">FSSAI amendment scan, last run {last}.</div>
   {pending}
 </div>
 """
     with st.container(key="rail"):
-        st.markdown(engine, unsafe_allow_html=True)
-        if role == "admin" and db():
-            st.button("Manage", key="p_man", on_click=go, args=("Updates and ledger",))
-        st.markdown(library + ledger + scan, unsafe_allow_html=True)
-        if role == "admin" and db():
-            st.button("Open inbox", key="p_inb", on_click=go, args=("Updates and ledger",))
+        with st.container(key="rail_engine"):
+            st.markdown(engine, unsafe_allow_html=True)
+            if can_manage:
+                st.button("Manage", key="p_man", on_click=go, args=("Updates and ledger",))
+        st.markdown(library + ledger, unsafe_allow_html=True)
+        with st.container(key="rail_scan"):
+            st.markdown(scan, unsafe_allow_html=True)
+            if show_inbox:
+                st.button("Open inbox", key="p_inb", on_click=go, args=("Updates and ledger",))
 
 
 # ------------------------------------------------------------------ main
@@ -1209,10 +1214,11 @@ def main():
                     st.error("The skill files are too large. Add some files to EXCLUDE_FILES.")
 
     initials = (re.sub(r"[^A-Za-z0-9]", "", user or "")[:2] or "U").upper()
+    title_txt = " ".join(w if w.lower() == "fssai" else w.capitalize() for w in APP_TITLE.split())
     with st.container(key="topbar"):
         c1, c2, c3 = st.columns([8, 1.4, 0.55], vertical_alignment="center")
         c1.markdown(f'<div class="topbar-crumb">Workspace <span class="dot-sep">/</span> '
-                    f'<b>{APP_TITLE.title()}</b></div>', unsafe_allow_html=True)
+                    f'<b>{html.escape(title_txt)}</b></div>', unsafe_allow_html=True)
         with c2:
             if st.button("About firm", key="about_top"):
                 show_about = True
