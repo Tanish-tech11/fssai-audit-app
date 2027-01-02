@@ -505,8 +505,6 @@ def decline(sb, row, user, note):
 
 # ------------------------------------------------------------------ page
 def page_updates(sb, user, ctx):
-    st.subheader("Updates and control ledger")
-    st.caption("Nothing reaches the library, the ledger or the engine files until it is approved here with APPLY.")
     t1, t2, t3, t4 = st.tabs(["Inbox", "Ledger", "Engine files", "Change log"])
     with t1:
         _tab_inbox(sb, user, ctx)

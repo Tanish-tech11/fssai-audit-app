@@ -4,6 +4,7 @@ from pathlib import Path
 
 import anthropic
 import streamlit as st
+import streamlit.components.v1 as components
 
 import fullreport
 import labelart
@@ -12,6 +13,7 @@ import labelgen
 import libcheck
 import claude_client
 import updates
+import ui_theme
 
 BASE = Path(__file__).parent
 SKILL_DIR = Path(os.getenv("SKILL_DIR", BASE / "skills" / "fssai-label-audit"))
@@ -56,29 +58,7 @@ APP_VERSION = "2026-11-23 full report every time"
 LABEL_EFFORT = os.getenv("LABEL_EFFORT", "medium").strip().lower()
 EFFORT_NAMES = {"low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra", "max": "Max"}
 
-CSS = """
-<style>
-#MainMenu, footer {visibility: hidden;}
-.block-container {padding-top: 2.2rem; max-width: 1250px;}
-.crumb {color:#6b6a68; font-size:.92rem; margin-bottom:.3rem;}
-.proj-title {font-family: Georgia, 'Times New Roman', serif; font-weight:600; font-size:2.5rem;
-  letter-spacing:-.02em; line-height:1.12; margin:.1rem 0 .7rem; color:#1f1e1d;}
-.proj-desc {color:#5c5b58; font-size:1.05rem; margin-bottom:1.5rem; max-width:62rem;}
-.hint {color:#6b6a68; font-size:1rem; margin:.1rem 0 .4rem;}
-.badge {color:#4a4946; font-size:.92rem; text-align:right; padding-top:.45rem;}
-.pmeta {color:#6b6a68; font-size:.88rem; margin:-.35rem 0 .3rem 1.9rem;}
-.psec {color:#8a8984; font-size:.85rem; margin:1.3rem 0 .2rem;}
-div[data-testid="stVerticalBlockBorderWrapper"] {border-radius:20px; border:1px solid #e4e2d9;
-  background:#ffffff; box-shadow:0 1px 10px rgba(0,0,0,.04);}
-div[data-testid="stFileUploaderDropzone"] {border-radius:14px;}
-.st-key-recents button {background:transparent; border:none; border-bottom:1px solid #ebe9e1; border-radius:0;
-  box-shadow:none; justify-content:flex-start; text-align:left; padding:.85rem .2rem; font-size:1rem;}
-.st-key-recents button:hover {background:#f1efe8;}
-.st-key-recents button p {text-align:left; font-weight:400;}
-.ago {color:#8a8984; font-size:.9rem; text-align:right; padding-top:.8rem;}
-.st-key-panel hr {margin:.5rem 0; border-color:#ebe9e1;}
-</style>
-"""
+CSS = ui_theme.CSS
 
 
 def ago(iso):
@@ -106,10 +86,21 @@ def model_label():
     return f"{name} {EFFORT_NAMES.get(EFFORT, EFFORT)}"
 
 
-def header(big):
-    st.markdown(f'<div class="crumb">Projects &nbsp;/&nbsp; {APP_TITLE}</div>', unsafe_allow_html=True)
-    if big:
-        st.markdown(f'<div class="proj-title">{APP_TITLE}</div><div class="proj-desc">{APP_DESC}</div>', unsafe_allow_html=True)
+def _parent_js(js, nonce=None):
+    """Run a small script in the parent Streamlit page (progressive enhancement only)."""
+    tag = f"<!--{nonce}-->" if nonce is not None else ""
+    try:
+        components.html(f"<script>try{{(function(){{{js}}})();}}catch(e){{}}</script>{tag}", height=0, width=0)
+    except Exception:
+        pass
+
+
+def page_head(overline, title_html, lede, right_html=""):
+    st.markdown(
+        f'<div class="page-head"><div><div class="overline">{overline}</div><h1>{title_html}</h1>'
+        f'<p class="lede">{lede}</p></div>{right_html}</div>',
+        unsafe_allow_html=True,
+    )
 
 
 # ------------------------------------------------------------------ skill loading
@@ -199,11 +190,29 @@ def authenticate(u, p):
     return None
 
 
+def platform_facts():
+    stt = panel_stats()
+    nfiles = len(list(SKILL_DIR.glob("*.md"))) + (1 if (SKILL_DIR / updates.REFERENCE_NAME).exists() else 0)
+    return nfiles, stt.get("lib_files"), stt.get("rows")
+
+
+def splash():
+    nfiles, npdfs, nrows = platform_facts()
+    st.markdown(ui_theme.splash_html(nfiles, npdfs, nrows), unsafe_allow_html=True)
+    with st.container(key="splash_btn"):
+        if st.button("Enter workspace", key="enter_ws"):
+            st.session_state["splash_done"] = True
+            st.rerun()
+
+
+@st.dialog("About the practice", width="large")
+def about_dialog():
+    st.markdown(ui_theme.ABOUT_BODY, unsafe_allow_html=True)
+
+
 def login():
     if st.session_state.get("user"):
         return True
-    st.markdown(CSS, unsafe_allow_html=True)
-    header(True)
     try:
         d = db()
     except Exception as e:
@@ -213,17 +222,38 @@ def login():
     if not d and not env_users():
         st.error("No users configured. The admin must set APP_USERS (or the Supabase settings).")
         return False
-    with st.form("login"):
-        u = st.text_input("Username")
-        p = st.text_input("Password", type="password")
-        ok = st.form_submit_button("Login")
+    nfiles, npdfs, nrows = platform_facts()
+    st.markdown(ui_theme.login_left_html(nfiles, npdfs, nrows), unsafe_allow_html=True)
+    err = st.session_state.get("login_err")
+    with st.container(key="login_card"):
+        st.markdown('<div class="login-eyebrow">Secure sign in</div>'
+                    '<h2 class="login-h2">Welcome <em>back.</em></h2>'
+                    '<p class="login-sub">Enter the user ID and password issued by your workspace administrator.</p>',
+                    unsafe_allow_html=True)
+        with st.form("login", clear_on_submit=False, border=False):
+            u = st.text_input("User ID", key="login_user", placeholder="e.g. admin")
+            p = st.text_input("Password", type="password", key="login_pass", placeholder="Enter password")
+            st.checkbox("Keep me signed in on this device", value=True, key="remember")
+            if err:
+                st.markdown(f'<div class="login-err" role="alert">{err}</div>', unsafe_allow_html=True)
+            ok = st.form_submit_button("Sign in", type="primary", width="stretch")
+            st.markdown(ui_theme.LOGIN_SECURE, unsafe_allow_html=True)
+    _parent_js(ui_theme.LOGIN_JS, st.session_state.get("login_nonce", 0))
     if ok:
-        role = authenticate(u.strip(), p)
+        st.session_state["login_nonce"] = st.session_state.get("login_nonce", 0) + 1
+        raw_u, raw_p = (u or "").strip(), p or ""
+        if not raw_u or not raw_p:
+            st.session_state["login_err"] = "Enter your user ID and password to continue."
+            st.rerun()
+        role = authenticate(raw_u, raw_p)
         if role:
-            st.session_state["user"], st.session_state["role"] = u.strip(), role
+            st.session_state.pop("login_err", None)
+            st.session_state["user"], st.session_state["role"] = raw_u, role
+            st.session_state["just_unlocked"] = True
             st.rerun()
         else:
-            st.error("Incorrect username or password.")
+            st.session_state["login_err"] = "Incorrect user ID or password."
+            st.rerun()
     return False
 
 
@@ -293,8 +323,11 @@ DOCX_MT = "application/vnd.openxmlformats-officedocument.wordprocessingml.docume
 
 def page_users():
     d = db()
-    st.subheader("Users")
     rows = d.table("app_users").select("username,role,active,created_at").order("created_at").execute().data
+    page_head("Access control", "Workspace <em>users.</em>",
+              "Create accounts, reset passwords and control who can open this workspace.",
+              f'<div class="head-meta"><div><strong>{len(rows)}</strong>accounts</div>'
+              f'<div><strong>{sum(1 for r in rows if r.get("active"))}</strong>active</div></div>')
     st.dataframe(rows, width="stretch")
     me = st.session_state["user"]
 
@@ -348,7 +381,6 @@ def page_users():
 def page_history():
     d = db()
     user, role = st.session_state["user"], st.session_state["role"]
-    st.subheader("Audit history")
     cols = "id,created_at,username,client,product,audit_date"
     has_path = True
     try:
@@ -362,6 +394,11 @@ def page_history():
         if role != "admin":
             q = q.eq("username", user)
         rows = q.execute().data
+    stamp_txt = ("#" + str(st.session_state.get("engine_stamp"))) if st.session_state.get("engine_stamp") else "Repo"
+    page_head("History", "Audit <em>archive.</em>",
+              "Every report is stamped with the rule version that produced it, so a finding can always be traced back to the text in force on that date.",
+              f'<div class="head-meta"><div><strong>{len(rows)}</strong>saved audits</div>'
+              f'<div><strong>{stamp_txt}</strong>engine stamp</div></div>')
     if not rows:
         st.info("No saved audits yet.")
         return
@@ -843,10 +880,10 @@ def page_audit(skill_text, est_tokens):
     if not skill_text.strip():
         st.error("The skills/fssai-label-audit folder is empty. Place the skill files in it.")
         return
-    with st.container(border=True):
-        st.markdown(f'<div class="hint">New audit in {APP_TITLE}</div>', unsafe_allow_html=True)
-        product = st.text_input("Product name", placeholder="Product name, for example Vitalmax Joint Care Capsules",
-                                label_visibility="collapsed")
+    with st.container(key="audit_card"):
+        st.markdown('<div class="card-head"><h3><span class="num">01</span> Audit brief</h3>'
+                    '<span class="meta">ENGINE-STAMPED REPORT</span></div>', unsafe_allow_html=True)
+        product = st.text_input("Product name", placeholder="Product name, for example Vitalmax Joint Care Capsules")
         no_label = st.checkbox("No label yet: create the label from the case details", key="no_label")
         if no_label:
             case_text = st.text_area("Case details", height=170, key="case_text",
@@ -1012,7 +1049,10 @@ def render_recents(user, role):
         rows = q.execute().data
     except Exception:
         return
-    st.markdown('<div class="psec">Recents</div>', unsafe_allow_html=True)
+    hc1, hc2 = st.columns([4, 1], vertical_alignment="bottom")
+    hc1.markdown('<div class="section-head"><div><h3>Recent audits</h3>'
+                 '<p>Latest reviews saved in this workspace.</p></div></div>', unsafe_allow_html=True)
+    hc2.button("View all", key="rec_all", width="stretch", on_click=go, args=("History",))
     if not rows:
         st.caption("No audits yet. Your audits will appear here.")
         return
@@ -1023,50 +1063,76 @@ def render_recents(user, role):
     with box:
         for r in rows:
             c1, c2 = st.columns([6, 1.6])
-            c1.button((r["product"] or "Untitled audit") + (f"  |  {r['client']}" if r.get("client") else ""),
+            c1.button((r["product"] or "Untitled audit") + (f"  /  {r['client']}" if r.get("client") else ""),
                       key=f"rc{r['id']}", width="stretch", on_click=go, args=("History", r["id"]))
             c2.markdown(f'<div class="ago">{ago(r["created_at"])}</div>', unsafe_allow_html=True)
 
 
-def render_panel(role, sizes, est_tokens):
+def render_panel(role, sizes, est_tokens, stamp=""):
     stt = panel_stats()
-    try:
-        box = st.container(key="panel")
-    except TypeError:
-        box = st.container()
-    with box:
-        st.markdown(f"**:material/description: Instructions**")
-        st.markdown(f'<div class="pmeta">{len(sizes)} engine files, about {est_tokens // 1000}k tokens</div>', unsafe_allow_html=True)
+    pct = max(2, min(100, int(est_tokens / max(1, MAX_CTX) * 100)))
+    stamp_main = f"#{stamp}" if stamp else "Local"
+    stamp_sub = "published engine" if stamp else "repository copy"
+    engine = f"""
+<div class="rcard">
+  <div class="rcard-head"><div class="rcard-title"><svg viewBox="0 0 24 24" fill="none"><path d="M6 4h9l4 4v12H6z" stroke="currentColor" stroke-width="1.6"/><path d="M15 4v4h4M9 12h7M9 15.5h5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Engine</div></div>
+  <div class="big">{stamp_main} <small>· {stamp_sub}</small></div>
+  <div class="sub">{len(sizes)} engine files, about {est_tokens // 1000}k tokens. Running from the published version.</div>
+  <div class="bar"><i style="width:{pct}%"></i></div>
+</div>
+"""
+    if stt.get("lib_files") is not None:
+        lib_body = (f'<div class="kv"><span>Documents</span><b>{stt["lib_files"]:,} PDFs</b></div>'
+                    f'<div class="kv"><span>Pages indexed</span><b>{stt.get("lib_pages", 0):,}</b></div>')
+    else:
+        lib_body = '<div class="kv"><span>Library</span><b>Not loaded</b></div>'
+    library = f"""
+<div class="rcard">
+  <div class="rcard-head"><div class="rcard-title"><svg viewBox="0 0 24 24" fill="none"><path d="M4 7c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3Zm0 0v10c0 1.7 3.6 3 8 3s8-1.3 8-3V7" stroke="currentColor" stroke-width="1.6"/></svg>Regulation library</div></div>
+  {lib_body}
+</div>
+"""
+    if stt.get("rows"):
+        ledger_body = (f'<div class="kv"><span>Checklist</span><b>{stt["rows"]:,} rows</b></div>'
+                       f'<div class="kv"><span>Sheets</span><b>{stt.get("sheets", 0)}</b></div>')
+    else:
+        ledger_body = '<div class="kv"><span>Ledger</span><b>Not loaded</b></div>'
+    ledger = f"""
+<div class="rcard">
+  <div class="rcard-head"><div class="rcard-title"><svg viewBox="0 0 24 24" fill="none"><path d="M4 5h16v14H4zM4 10h16M10 10v9" stroke="currentColor" stroke-width="1.6"/></svg>Control ledger</div></div>
+  {ledger_body}
+</div>
+"""
+    last = ago(stt["scan"]) if stt.get("scan") else "not run yet"
+    pending = f'<div class="kv" style="margin-top:8px;border-top:1px solid #efebe1;padding-top:8px"><span>Waiting for review</span><b>{stt["pending"]} items</b></div>' if stt.get("pending") else ""
+    scan = f"""
+<div class="rcard">
+  <div class="rcard-head"><div class="rcard-title"><svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.6"/><path d="M12 7.5V12l3 2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Weekly scan</div></div>
+  <div class="sub" style="margin-top:0">FSSAI amendment scan, last run {last}.</div>
+  {pending}
+</div>
+"""
+    with st.container(key="rail"):
+        st.markdown(engine, unsafe_allow_html=True)
         if role == "admin" and db():
             st.button("Manage", key="p_man", on_click=go, args=("Updates and ledger",))
-        st.divider()
-        st.markdown("**:material/folder_open: Context**")
-        if "lib_files" in stt:
-            st.markdown(f'<div class="pmeta">{stt["lib_files"]} library PDFs, {stt["lib_pages"]:,} pages</div>', unsafe_allow_html=True)
-        else:
-            st.markdown('<div class="pmeta">Library not loaded</div>', unsafe_allow_html=True)
-        st.divider()
-        st.markdown("**:material/table_chart: Control ledger**")
-        if stt.get("rows"):
-            st.markdown(f'<div class="pmeta">{stt["rows"]:,} rows in {stt.get("sheets", 0)} sheets</div>', unsafe_allow_html=True)
-        else:
-            st.markdown('<div class="pmeta">Not loaded</div>', unsafe_allow_html=True)
-        st.divider()
-        st.markdown("**:material/schedule: Scheduled**")
-        last = ago(stt["scan"]) if stt.get("scan") else "not run yet"
-        wait = f", {stt['pending']} waiting for review" if stt.get("pending") else ""
-        st.markdown(f'<div class="pmeta">FSSAI weekly amendment scan, last run {last}{wait}</div>', unsafe_allow_html=True)
+        st.markdown(library + ledger + scan, unsafe_allow_html=True)
         if role == "admin" and db():
             st.button("Open inbox", key="p_inb", on_click=go, args=("Updates and ledger",))
-        st.markdown('<div class="psec">Private</div>', unsafe_allow_html=True)
 
 
 # ------------------------------------------------------------------ main
 def main():
     st.set_page_config(page_title="FSSAI Label Audit", layout="wide")
+    st.html(CSS)
+    if not st.session_state.get("splash_done"):
+        splash()
+        return
     if not login():
         return
-    st.markdown(CSS, unsafe_allow_html=True)
+    if st.session_state.pop("just_unlocked", False):
+        st.markdown(ui_theme.GRANT_HTML, unsafe_allow_html=True)
+        _parent_js(ui_theme.GRANT_JS)
     user, role = st.session_state["user"], st.session_state["role"]
     d = db()
     stamp = ""
@@ -1104,13 +1170,17 @@ def main():
     if st.session_state.get("menu") not in pages:
         st.session_state["menu"] = "New audit"
 
+    show_about = False
     with st.sidebar:
-        st.markdown(f"**{APP_TITLE.title()}**")
+        st.markdown(ui_theme.sidebar_brand_html(), unsafe_allow_html=True)
         page = st.radio("Menu", pages, key="menu", label_visibility="collapsed")
-        st.caption(f"Signed in as {user} ({role})")
-        st.caption(f"Version: {APP_VERSION}")
-        if st.button("Logout"):
+        st.markdown('<div class="side-cap" style="margin-top:8px">Practice</div>', unsafe_allow_html=True)
+        if st.button("About the practice", key="nav_about", width="stretch"):
+            show_about = True
+        st.markdown(ui_theme.sidebar_bottom_html(user, role, stamp, len(sizes)), unsafe_allow_html=True)
+        if st.button("Logout", key="logout", width="stretch"):
             st.session_state.clear()
+            st.session_state["splash_done"] = True
             st.rerun()
         if role == "admin":
             with st.expander("Admin"):
@@ -1138,20 +1208,48 @@ def main():
                 if est_tokens > MAX_CTX:
                     st.error("The skill files are too large. Add some files to EXCLUDE_FILES.")
 
-    header(page == "New audit")
+    initials = (re.sub(r"[^A-Za-z0-9]", "", user or "")[:2] or "U").upper()
+    with st.container(key="topbar"):
+        c1, c2, c3 = st.columns([8, 1.4, 0.55], vertical_alignment="center")
+        c1.markdown(f'<div class="topbar-crumb">Workspace <span class="dot-sep">/</span> '
+                    f'<b>{APP_TITLE.title()}</b></div>', unsafe_allow_html=True)
+        with c2:
+            if st.button("About firm", key="about_top"):
+                show_about = True
+        c3.markdown(f'<div class="top-avatar">{initials}</div>', unsafe_allow_html=True)
+
     if page == "History":
         page_history()
     elif page == "Users":
         page_users()
     elif page == "Updates and ledger":
+        stt = panel_stats()
+        page_head("Rule control room", "Updates &amp; <em>ledger.</em>",
+                  "Nothing reaches the library, ledger or engine files until it is approved here. "
+                  "Proposals submitted from Cowork wait for an administrator's decision.",
+                  f'<div class="head-meta"><div><strong>{stt.get("rows", 0):,}</strong>ledger rows</div>'
+                  f'<div><strong>{stt.get("pending", 0)}</strong>scan items waiting</div></div>')
         updates.page_updates(db(), user, {"api_key": api_key(), "model": MODEL, "skill_dir": SKILL_DIR})
     else:
+        stack = ('<div class="brief-head"><div class="doc-stack" aria-hidden="true">'
+                 '<div class="sheet s1"><div class="ln dark"></div><div class="ln w85"></div><div class="ln w60"></div><div class="ln w85"></div><div class="ln w40"></div><div class="mark"></div></div>'
+                 '<div class="sheet s2"><div class="ln dark"></div><div class="ln w60"></div><div class="ln w85"></div><div class="ln w60"></div><div class="ln w85"></div><div class="mark"></div></div>'
+                 '<div class="sheet s3"><div class="ln dark"></div><div class="ln w85"></div><div class="ln w40"></div><div class="ln w85"></div><div class="ln w60"></div><div class="mark"></div></div>'
+                 '</div>'
+                 f'<div class="head-meta"><div><strong>{len(sizes)}</strong>engine files</div>'
+                 f'<div><strong>{est_tokens // 1000}k</strong>context tokens</div></div></div>')
+        page_head("New audit", "Audit a <em>label.</em>",
+                  "Upload the label artwork and the case file. The engine checks each declaration against the current rule text and returns a marked-up report for review.",
+                  stack)
         left, right = st.columns([2.1, 1], gap="large")
         with left:
             page_audit(skill_text, est_tokens)
             render_recents(user, role)
         with right:
-            render_panel(role, sizes, est_tokens)
+            render_panel(role, sizes, est_tokens, stamp)
+
+    if show_about:
+        about_dialog()
 
 
 main()
